@@ -17,6 +17,8 @@ namespace ProfLog
                 Counters.MainThreadId = Thread.CurrentThread.ManagedThreadId;
                 GcProbe.Init();
                 Log.Out("[ProfLog] gc: " + GcProbe.State);
+                HeapNative.Init(modInstance != null ? modInstance.Path : null);
+                Log.Out("[ProfLog] heap: " + HeapNative.State);
                 Harmony harmony = new Harmony("com.proflog");
                 HarmonyInstance = harmony;
                 PatchTable.ApplyAll(harmony);

@@ -69,7 +69,15 @@ namespace ProfLog
                 + "proflog rss now         run an smaps breakdown at the next sample\n"
                 + "proflog rss every <sec> seconds between smaps breakdowns, 0 disables, default 300\n"
                 + "proflog rss mallinfo <sec>  seconds between mallinfo2 reads, 0 disables, default 60\n"
-                + "proflog events [n]      the last n journal events, default 15";
+                + "proflog events [n]      the last n journal events, default 15\n"
+                + "proflog heap            heap tools state, the last part walk and the last census top\n"
+                + "proflog heap parts      the last walk of the managed heap by part\n"
+                + "proflog heap parts now  walk the parts at the next sample\n"
+                + "proflog heap parts every <sec>  seconds between part walks, 0 disables, minimum 60, default 300\n"
+                + "proflog heap parts budget <ms>  time budget of one part walk, default 5000\n"
+                + "proflog heap census     what a full census does and what it cost last time, runs nothing\n"
+                + "proflog heap census now [owners <k>] [depth <n>]  full census by type, stops every thread for its duration\n"
+                + "proflog heap census top [n]  the n largest types of the last census, default 25";
         }
 
         private static bool OnOff(List<string> p, int idx, out bool v)
@@ -313,6 +321,10 @@ namespace ProfLog
                         return true;
                     }
 
+                case "heap":
+                    ExecuteHeap(p);
+                    return true;
+
                 case "events":
                     {
                         EventRec[] ev = EventLog.Recent(Math.Max(1, IntArg(p, 1, 15)));
@@ -333,6 +345,128 @@ namespace ProfLog
                     }
             }
             return false;
+        }
+
+        private static void ExecuteHeap(List<string> p)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            string b = p.Count >= 2 ? p[1].ToLowerInvariant() : "";
+            string c = p.Count >= 3 ? p[2].ToLowerInvariant() : "";
+            if (b == "")
+            {
+                Out("heap: " + HeapNative.State + " | library " + HeapNative.LibraryPath);
+                Out("parts: every " + HeapParts.EverySec + "s, budget " + HeapParts.BudgetMs + "ms, " + HeapParts.State + ", missing types: " + HeapParts.MissingTypes());
+                Out(HeapParts.SummaryLine());
+                HeapCensusRecord last = HeapCensus.Last;
+                Out(last == null ? "census: none yet, see 'proflog heap census'" : "census #" + last.Number + " top:");
+                if (last != null)
+                {
+                    List<string> top = HeapCensus.TopLines(last, 10);
+                    for (int i = 0; i < top.Count; i++)
+                    {
+                        Out(top[i]);
+                    }
+                }
+                return;
+            }
+            if (b == "parts")
+            {
+                if (c == "now")
+                {
+                    HeapParts.Requested = true;
+                    Out("part walk at the next sample");
+                    return;
+                }
+                if (c == "every")
+                {
+                    int s = IntArg(p, 3, -1);
+                    if (s < 0 || (s > 0 && s < 60))
+                    {
+                        Out("usage: proflog heap parts every <sec>, 0 disables, minimum 60");
+                        return;
+                    }
+                    HeapParts.EverySec = s;
+                    Out("part walk every " + s + "s");
+                    return;
+                }
+                if (c == "budget")
+                {
+                    int ms = IntArg(p, 3, -1);
+                    if (ms < 100 || ms > 60000)
+                    {
+                        Out("usage: proflog heap parts budget <100..60000 ms>");
+                        return;
+                    }
+                    HeapParts.BudgetMs = ms;
+                    Out("part walk budget " + ms + "ms");
+                    return;
+                }
+                HeapPartsRun r = HeapParts.Last;
+                if (r == null)
+                {
+                    Out("no part walk yet, 'proflog heap parts now'");
+                    return;
+                }
+                Out(HeapParts.SummaryLine());
+                for (int i = 0; i < r.Rows.Count; i++)
+                {
+                    HeapPartRow row = r.Rows[i];
+                    Out(string.Format(inv, "  {0,-18} {1,8:F1}MB {2,10} objects {3,8} roots{4} | {5}",
+                        row.Part, row.Bytes / 1048576.0, row.Objects, row.Roots, row.Truncated != 0 ? " TRUNCATED" : "", row.Detail));
+                    if (row.Top.Length > 0)
+                    {
+                        Out("      " + row.Top);
+                    }
+                }
+                return;
+            }
+            if (b == "census")
+            {
+                if (c == "now")
+                {
+                    int k = HeapCensus.TopK;
+                    int d = HeapCensus.Depth;
+                    for (int i = 3; i + 1 < p.Count; i += 2)
+                    {
+                        string key = p[i].ToLowerInvariant();
+                        int v;
+                        if (!int.TryParse(p[i + 1], out v))
+                        {
+                            continue;
+                        }
+                        if (key == "owners")
+                        {
+                            k = Math.Max(0, Math.Min(256, v));
+                        }
+                        else if (key == "depth")
+                        {
+                            d = Math.Max(0, Math.Min(6, v));
+                        }
+                    }
+                    List<string> lines = HeapCensus.Run(k, d);
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        Out(lines[i]);
+                    }
+                    return;
+                }
+                if (c == "top")
+                {
+                    List<string> top = HeapCensus.TopLines(HeapCensus.Last, Math.Max(1, IntArg(p, 3, 25)));
+                    for (int i = 0; i < top.Count; i++)
+                    {
+                        Out(top[i]);
+                    }
+                    return;
+                }
+                string[] ex = HeapCensus.Explain().Split('\n');
+                for (int i = 0; i < ex.Length; i++)
+                {
+                    Out(ex[i]);
+                }
+                return;
+            }
+            Out("usage: proflog heap [parts [now|every <sec>|budget <ms>] | census [now [owners <k>] [depth <n>] | top [n]]]");
         }
 
         private static void Out(string s)
@@ -451,6 +585,7 @@ namespace ProfLog
                         Out("  " + bad[i]);
                     }
                     Out("phases: " + PhaseProbe.State + " | gc: " + GcProbe.State + " | threadCpu=" + Native.CpuOk);
+                    Out("heap: " + HeapNative.State + " | heap part types missing: " + HeapParts.MissingTypes());
                     return;
                 }
 

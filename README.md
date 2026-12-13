@@ -3,7 +3,7 @@
 A read-only measurement mod for the 7 Days to Die dedicated server. It wraps the engine's hot call
 sites with Harmony, marks every subsystem of Unity's PlayerLoop, and every N seconds samples the
 counters, the frame time distribution, the world state, per-thread process CPU, the Boehm collector,
-process memory, the memory pools and Unity's native objects into TSV files.
+process memory, the memory pools, Unity's native objects and the managed heap into TSV files.
 
 > Server-side Harmony mod · 7 Days to Die dedicated server 3.x · no client download · read-only
 
@@ -34,6 +34,11 @@ process memory, the memory pools and Unity's native objects into TSV files.
 * censuses live `UnityEngine.Object` counts and their native memory per type, the loaded
   `AssetBundle`s, the components that cost the engine time (Animator, Rigidbody, colliders and
   others), and the names and types behind the counts, which is how a leak gets a source;
+* splits the managed heap by owner: every 300 s it walks the object graph from known game roots —
+  chunks, pools, region files, world generation, prefabs, decorations, dynamic mesh, entities, player
+  maps, persistent players, pathfinding, definitions — and writes the bytes each of them holds;
+* on demand censuses the whole managed heap by type, with the referrer chain of the largest objects,
+  which is how a gigabyte of `UInt16[]` gets an owner;
 * keeps a journal of what happened when: joins and disconnects, blood moon, hordes, console
   commands, pool cleanups, censuses;
 * writes summaries into the server log and into its own file.
@@ -46,7 +51,12 @@ boundary, and none of them changes what the game computes:
 * `ConnectionManager.ProcessPackages` gets a transpiler that routes the `NetPackage.ProcessPackage`
   call through a timing wrapper which calls the same method with the same arguments;
 * the lock-wait measurement (`lockprobe`) can perturb lock ordering and can be turned off while
-  running.
+  running;
+* the heap part walk disables the collector while it runs and stops every thread for a few
+  milliseconds to read the type table and the heap sections; to report the game's own estimate it
+  calls `Chunk.GetUsedMem`, which rewrites a cached statistics field nothing else reads;
+* `proflog heap census now` forces a full collection and stops every thread for the length of the
+  census, seconds on a large heap. It never runs by itself.
 
 ## Requirements
 
@@ -56,6 +66,7 @@ boundary, and none of them changes what the game computes:
 | dependency | `0_TFP_Harmony` (ships with the server) |
 | clients | nothing to download, server-side only |
 | config file | none — everything is set from the console |
+| platform | Linux x86_64; the managed heap tools need `libproflogheap.so` next to `ProfLog.dll`, the rest works without it |
 
 Branches of this repository:
 
@@ -64,7 +75,7 @@ Branches of this repository:
 | [`3.x`](https://github.com/kotfoxtrot/7d2d_ProfLog/tree/3.x) | 3.0, 3.1, 3.2 |
 | [`2.6`](https://github.com/kotfoxtrot/7d2d_ProfLog/tree/2.6) | 2.6 |
 
-Version 1.6 is built against V 3.5 (b16), Unity 2022.3 and the Mono 6.13 runtime that ships with it.
+Version 1.7 is built against V 3.5 (b16), Unity 2022.3 and the Mono 6.13 runtime that ships with it.
 The Boehm collector inside that runtime reports itself as bdwgc 7.7.0.
 
 This mod is standalone: it does not need, and is not needed by, anything else. See
@@ -77,7 +88,7 @@ This mod is standalone: it does not need, and is not needed by, anything else. S
 1. Download the archive for your game version from
    [Releases](https://github.com/kotfoxtrot/7d2d_ProfLog/releases).
 2. Unpack it into `<server>/Mods/` so that you end up with `<server>/Mods/1_ProfLog/` containing
-   `ProfLog.dll` and `ModInfo.xml`.
+   `ProfLog.dll`, `libproflogheap.so` and `ModInfo.xml`.
 3. Restart the server.
 
 ### From source
@@ -92,7 +103,11 @@ dotnet build -c Release -p:GameRoot=/path/to/server
 `Mods/0_TFP_Harmony`. Omit `-p:GameRoot` and the path baked into the `.csproj` is used. The build
 references the game assemblies in place and never copies them.
 
-Copy `bin/ProfLog.dll` and `ModInfo.xml` into `<server>/Mods/1_ProfLog/`.
+The same build compiles `native/proflogheap.c` with `gcc` into `bin/libproflogheap.so`. The library
+links nothing but libc: every runtime function it calls is resolved by the mod at startup and handed
+over as a pointer, so it does not depend on where the game keeps its Mono runtime.
+
+Copy `bin/ProfLog.dll`, `bin/libproflogheap.so` and `ModInfo.xml` into `<server>/Mods/1_ProfLog/`.
 
 ### Folder name
 
@@ -160,6 +175,15 @@ proflog rss every <sec>      seconds between smaps breakdowns, 0 disables, minim
 proflog rss mallinfo <sec>   seconds between mallinfo2 reads, 0 disables (default 60)
 
 proflog events [n]           the last n journal events (default 15)
+
+proflog heap                 heap tools state, the last part walk and the last census top
+proflog heap parts           the last walk of the managed heap by part
+proflog heap parts now       walk the parts at the next sample
+proflog heap parts every <sec>  seconds between part walks, 0 disables, minimum 60 (default 300)
+proflog heap parts budget <ms>  time budget of one part walk (default 5000)
+proflog heap census          what a full census does and what the last one cost; runs nothing
+proflog heap census now [owners <k>] [depth <n>]  full census by type (default k=32, depth=4)
+proflog heap census top [n]  the n largest types of the last census (default 25)
 ```
 
 **The first thing to do after startup is `proflog patches`.** If anything in that list has failed,
@@ -186,6 +210,9 @@ with the state of the PlayerLoop markers, the Boehm binding and the thread CPU c
 | `proflog_buffs_<stamp>.tsv` | one row per buff and event type, and per event type, per interval |
 | `proflog_events_<stamp>.tsv` | the journal, one row per event |
 | `proflog_rss_<stamp>.tsv` | one block per smaps breakdown: category totals, anonymous memory by mapping size, the largest files |
+| `proflog_heapparts_<stamp>.tsv` | one block per part walk: one row per part, then the sum, the collector's bytes in use and the remainder |
+| `proflog_heap_<stamp>.tsv` | one block per census: one row per managed type with count, bytes and the change since the previous census |
+| `proflog_heapobj_<stamp>.tsv` | one block per census: timings, the largest objects with their referrer chains, Boehm object kinds, non-object blocks |
 | `proflog_summary_<stamp>.log` | the same summaries that go to the main log, with timestamps |
 
 Summaries are mirrored into the main server log with the `[ProfLog]` prefix. A separate file is
@@ -392,6 +419,60 @@ was happening.
 Every 300 s by default, and on `proflog rss now`, `/proc/self/smaps` is broken down into the rss TSV:
 totals per category (`anon brk stack anon_named special lib dll asset file deleted`), anonymous
 memory by mapping size (`size>=1G` … `size<1M`), and the largest files by RSS.
+
+### Managed heap
+
+Mono's heap is the larger half of RSS on a busy server, and the collector's own numbers only say how
+big it is. Two tools say what is in it. Both go through `libproflogheap.so`, which talks to the Boehm
+collector and the Mono runtime directly.
+
+**Parts, every 300 s.** The sampler thread walks the object graph from roots it takes out of the
+game, part by part, in this order:
+
+| part | roots | owns (stops other parts) |
+|---|---|---|
+| `chunks` | every loaded chunk, under the chunk cache read lock | `Chunk` |
+| `pools` | the static fields of `MemoryPools`, so pooled chunks count here | — |
+| `region` | `RegionFileManager` | `RegionFileManager`, `RegionFileAccessAbstract` |
+| `world_gen` | the chunk provider and the biome spawn manager | the provider, `WorldBiomeProviderFromImage`, `WorldDecoratorPOIFromImage`, `HeightMap` |
+| `prefabs` | `DynamicPrefabDecorator` | it, `PrefabInstance`, `Prefab`, `PrefabCache` |
+| `decorations` | `DecoManager` | it, `DecoChunk` |
+| `dynamic_mesh` | `DynamicMeshManager` and the statics of `DynamicMeshServer` | `DynamicMeshManager`, `DynamicMeshContainer` |
+| `entities` | every entity in `World.Entities` | `Entity` |
+| `maps` | the map database of every chunk observer | `MapChunkDatabase` |
+| `persistent_players` | `PersistentPlayerList` | it, `PersistentPlayerData` |
+| `pathfinding` | `AstarPath.active.data`, `AstarManager` | `AstarManager`, `AstarData`, `NavGraph` |
+| `definitions` | the static lists of blocks, items, entity classes, buffs, recipes, loot, progression, quests, localization, and `WorldBiomes` | those classes |
+
+Every part also stops at `UnityEngine.Object` (whose memory is native and counted by the native
+census), at reflection objects, delegates, threads and the app domain, and at `World`, `ChunkManager`
+and `GameManager`, through which everything reaches everything. A part walks into its own anchor
+types and stops at the anchors of every other part, so an item in a player's inventory lands in
+`entities` and a player's map lands in `maps`. An object reachable from two parts is counted once,
+in the first part that reaches it, so the rows partition the bytes they cover. The `*other` row is
+what the collector holds that no part reaches: other statics, mods, garbage not yet collected.
+
+The walk runs with the collector disabled so that nothing it is reading can be freed under it, and
+it stops every thread only for a few milliseconds at the start, to read the type table and the heap
+section list — Unity's `mono_unity_class_for_each` and `GC_foreach_heap_section` are only safe with
+the loader lock held and the world stopped. Pointers are found conservatively: every aligned word of
+an object that is not pointer-free is checked with `GC_base`, and only words that point exactly at
+the start of a live object with a known vtable are followed. Visited objects are kept in a bitmap
+over the heap sections, one bit per 16-byte granule. Measured on the game's own Mono runtime outside
+the game: 10 million objects in 0.3 s, 3.5 ms of stopped world on a 2.7 GB heap. `detail` adds what
+the game itself reports — loaded chunks, tile entities, `Chunk.GetUsedMem`, entities by class, map
+databases, prefab instances — and `top` the largest types inside each part.
+
+**Census, on demand.** `proflog heap census now` forces a full collection, stops every thread and
+enumerates every object the collector marked live, grouped by vtable, so every managed type in the
+heap gets a count and a byte total, and every type a delta against the previous census. Then, for
+the `owners` largest objects, it scans the heap again for who references each of them, `depth`
+times up the chain: `UInt16[] <- List<UInt16[]> <- BigOwner <- static StaticHolder`. A `static T`
+link is the static field storage of class `T`. Blocks whose first word is not a vtable — static
+field storage, Mono's own allocations — are counted apart as non-object. The time the world stays
+stopped is the walk plus one heap scan per depth level; on the 2.7 GB test heap that was 0.12 s for
+the walk and 0.09 s per level, and the full collection before it 0.12 s. The census runs on the
+thread that issued the command, which for the console is the main thread.
 
 ### Worker threads
 
@@ -600,6 +681,15 @@ dirty flags, `maxChunkAge`, `maxBytes`, and the state of `lockprobe`.
 - Reading `/proc/self/smaps` holds the process memory map lock for as long as the read takes, and
   the rss TSV records how long that was (`scan_ms`). Other threads that map or unmap memory in that
   time wait. That is why the breakdown runs every 300 s and not every sample.
+- The heap part walk disables the collector for as long as it runs, so the heap can grow by what the
+  game allocates meanwhile: at 6–7 MB/s and a 5 s budget, up to about 35 MB, released by the next
+  collection. It also allocates its own bitmap, about 1/128 of the heap, for the length of the walk.
+  `proflog heap parts every 0` turns it off.
+- A census stops every thread for the whole census and forces a full collection before it. On a
+  7 GB heap expect seconds, more with a deep owner scan; run it when the pause is acceptable, and
+  use `depth 0` to skip the owner scan.
+- Part bytes are a partition by first reach in a fixed order, not retained sizes: an object shared
+  between a chunk and an entity counts in `chunks` because `chunks` walks first.
 - Exceptions inside the frame clock or the PlayerLoop markers would land in the game's own frame.
   Both catch them, switch themselves off and log the reason; `proflog` shows `FAULTED` or
   `disabled after error`.

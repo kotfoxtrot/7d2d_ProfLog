@@ -153,6 +153,46 @@ namespace ProfLog
             return -1;
         }
 
+        public static object Member(object obj, string name)
+        {
+            return Get(obj, name, true);
+        }
+
+        public static object StaticMember(Type t, string name)
+        {
+            if (t == null)
+            {
+                return null;
+            }
+            try
+            {
+                MemberInfo m = Resolve(t, name, true);
+                FieldInfo f = m as FieldInfo;
+                if (f != null && f.IsStatic)
+                {
+                    return f.GetValue(null);
+                }
+                PropertyInfo p = m as PropertyInfo;
+                if (p != null)
+                {
+                    MethodInfo g = p.GetGetMethod(true);
+                    if (g != null && g.IsStatic)
+                    {
+                        return p.GetValue(null, null);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static int Count(object o)
+        {
+            return CountOf(o);
+        }
+
         public static object FindRegionFileManager()
         {
             try

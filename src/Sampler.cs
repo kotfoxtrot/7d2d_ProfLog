@@ -66,7 +66,10 @@ namespace ProfLog
             new Tsv { Key = "buffs", Prefix = "proflog_buffs_", Ext = ".tsv" },
             new Tsv { Key = "spikes", Prefix = "proflog_spikes_", Ext = ".tsv" },
             new Tsv { Key = "events", Prefix = "proflog_events_", Ext = ".tsv" },
-            new Tsv { Key = "rss", Prefix = "proflog_rss_", Ext = ".tsv" }
+            new Tsv { Key = "rss", Prefix = "proflog_rss_", Ext = ".tsv" },
+            new Tsv { Key = "heapparts", Prefix = "proflog_heapparts_", Ext = ".tsv" },
+            new Tsv { Key = "heap", Prefix = "proflog_heap_", Ext = ".tsv" },
+            new Tsv { Key = "heapobj", Prefix = "proflog_heapobj_", Ext = ".tsv" }
         };
 
         private static Thread worker;
@@ -469,7 +472,7 @@ namespace ProfLog
             sp.WriteLine(sb.ToString());
 
             StreamWriter ev = W("events");
-            ev.WriteLine("# ProfLog event journal: player_spawn player_disconnect bloodmoon_start bloodmoon_end horde_start console pools_cleanup census scripts_probe phases_lost");
+            ev.WriteLine("# ProfLog event journal: player_spawn player_disconnect bloodmoon_start bloodmoon_end horde_start console pools_cleanup census scripts_probe phases_lost heap_parts heap_census");
             ev.WriteLine("# console: only the command name is kept, src = player|remote|server; ms = duration where it applies, -1 otherwise");
             ev.WriteLine("ts\tuptime_s\tevent\tms\tdetail");
 
@@ -479,6 +482,27 @@ namespace ProfLog
             r.WriteLine("# categories: anon brk stack anon_named special lib dll asset file deleted");
             r.WriteLine("# reading smaps takes the process mmap lock for the duration of the read, scan_ms says how long that was");
             r.WriteLine("ts\tuptime_s\tscan_ms\tcategory\tname\trss_kb\tanon_kb\tswap_kb\tmappings");
+
+            StreamWriter hp = W("heapparts");
+            hp.WriteLine("# ProfLog managed heap by part: a walk of the object graph from known game roots every HeapParts.EverySec seconds (proflog heap parts now forces one)");
+            hp.WriteLine("# the walk runs on the sampler thread with the collector disabled; it stops every thread only briefly to read the type table and the heap sections, stop_ms");
+            hp.WriteLine("# parts own their anchor types (chunks: Chunk, entities: Entity, ...) and stop at the anchors of the others and at UnityEngine.Object, reflection, delegates, threads and World");
+            hp.WriteLine("# an object reachable from two parts is counted once, in the first; parts walk in the order below, so the rows partition the bytes they cover");
+            hp.WriteLine("# bytes are Boehm slot sizes; boundary = references that hit another part's anchor or a stop type; truncated = time or object budget hit");
+            hp.WriteLine("# rows part='*sum' is the total of the parts, '*used' the collector's bytes in use (GC.GetTotalMemory), '*other' what no part reaches");
+            hp.WriteLine("ts\tuptime_s\trun\tpart\troots\tinvalid_roots\tobjects\tbytes\tboundary\tunknown\ttruncated\tms\tstop_ms\tdetail\ttop");
+
+            StreamWriter hc = W("heap");
+            hc.WriteLine("# ProfLog full managed heap census by type, one block per 'proflog heap census now'");
+            hc.WriteLine("# a census forces a full collection, stops every thread and enumerates every live (marked) Boehm object; bytes are slot sizes");
+            hc.WriteLine("# d_count and d_bytes are deltas from the previous census in this session, empty for the first one; new = the type was absent before");
+            hc.WriteLine("ts\tuptime_s\tcensus\tassembly\ttype\tcount\tbytes\td_count\td_bytes");
+
+            StreamWriter ho = W("heapobj");
+            ho.WriteLine("# ProfLog census detail: section=stats one line of timings and totals, big = the largest objects with their referrer chain,");
+            ho.WriteLine("# kind = Boehm object kinds (0 pointer-free, 1 normal, 2 uncollectable, others typed/mono kinds), nonobject = blocks whose first word is not a known vtable");
+            ho.WriteLine("# chain: 'A <- B' means B holds a reference to A; 'static T' is the static field storage of T; '...' means the depth limit was reached");
+            ho.WriteLine("ts\tuptime_s\tcensus\tsection\trank\tname\tcount\tbytes\treferrers\tchain");
         }
 
         private static void Loop()
@@ -545,6 +569,12 @@ namespace ProfLog
                     {
                         LastRss = MemProbe.ScanSmaps();
                         WriteRssRows(ts, up);
+                    }
+                    HeapCensus.Drain(c => WriteHeapCensus(c, total.Elapsed.TotalSeconds));
+                    if (HeapParts.Due())
+                    {
+                        HeapPartsRun hr = HeapParts.Run();
+                        WriteHeapPartRows(DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv), total.Elapsed.TotalSeconds, hr);
                     }
                     FlushNow();
                     Rows++;
@@ -1104,6 +1134,103 @@ namespace ProfLog
             w.WriteLine(sb.ToString());
         }
 
+        private static void WriteHeapPartRows(string ts, double uptime, HeapPartsRun r)
+        {
+            StreamWriter w = W("heapparts");
+            if (w == null || r == null)
+            {
+                return;
+            }
+            lock (w)
+            {
+                string stopMs = (r.Stats.RefreshStopUs / 1000.0).ToString("F2", Inv);
+                if (r.Rc != 0)
+                {
+                    w.WriteLine(ts + "\t" + uptime.ToString("F1", Inv) + "\t" + r.Run + "\t*error\t0\t0\t0\t0\t0\t0\t0\t" + r.WallMs.ToString("F1", Inv) + "\t" + stopMs + "\t" + Clean("rc=" + r.Rc + " " + r.Error) + "\t");
+                    return;
+                }
+                for (int i = 0; i < r.Rows.Count; i++)
+                {
+                    HeapPartRow p = r.Rows[i];
+                    sb.Length = 0;
+                    sb.Append(ts).Append('\t').Append(uptime.ToString("F1", Inv)).Append('\t').Append(r.Run).Append('\t').Append(p.Part);
+                    sb.Append('\t').Append(p.Roots).Append('\t').Append(p.InvalidRoots).Append('\t').Append(p.Objects).Append('\t').Append(p.Bytes);
+                    sb.Append('\t').Append(p.Boundary).Append('\t').Append(p.Unknown).Append('\t').Append(p.Truncated);
+                    sb.Append('\t').Append(p.Ms.ToString("F1", Inv)).Append('\t').Append(stopMs);
+                    sb.Append('\t').Append(Clean(p.Detail)).Append('\t').Append(Clean(p.Top));
+                    w.WriteLine(sb.ToString());
+                }
+                long sum = HeapParts.SumBytes(r);
+                string pre = ts + "\t" + uptime.ToString("F1", Inv) + "\t" + r.Run + "\t";
+                string walkDetail = string.Format(Inv, "visited={0} peak_stack={1} sections={2} map={3:F1}MB types={4} refreshed={5} gather={6:F0}ms",
+                    r.Stats.Visited, r.Stats.PeakStack, r.Stats.Sections, r.Stats.VisitedMapBytes / 1048576.0, r.Stats.TypesTotal, r.Stats.Refreshed, r.GatherMs);
+                w.WriteLine(pre + "*sum\t0\t0\t" + r.Stats.Visited + "\t" + sum + "\t0\t0\t0\t" + r.WallMs.ToString("F1", Inv) + "\t" + stopMs + "\t" + walkDetail + "\t");
+                w.WriteLine(pre + "*used\t0\t0\t0\t" + r.UsedBytes + "\t0\t0\t0\t0\t" + stopMs + "\t\t");
+                w.WriteLine(pre + "*other\t0\t0\t0\t" + (r.UsedBytes - sum) + "\t0\t0\t0\t0\t" + stopMs + "\t\t");
+            }
+        }
+
+        private static void WriteHeapCensus(HeapCensusRecord c, double upNow)
+        {
+            StreamWriter w = W("heap");
+            StreamWriter o = W("heapobj");
+            if (w == null || o == null || c == null)
+            {
+                return;
+            }
+            string ts = TicksTime(c.Ticks);
+            string up = UptimeAt(c.Ticks, upNow).ToString("F1", Inv);
+            string pre = ts + "\t" + up + "\t" + c.Number + "\t";
+            HeapCensusResult r = c.Result;
+            lock (w)
+            {
+                for (int i = 0; i < r.Types.Count; i++)
+                {
+                    HeapTypeRow t = r.Types[i];
+                    sb.Length = 0;
+                    sb.Append(pre).Append(Clean(t.Assembly)).Append('\t').Append(Clean(t.Type)).Append('\t').Append(t.Count).Append('\t').Append(t.Bytes).Append('\t');
+                    long[] p;
+                    if (c.Previous != null && c.Previous.TryGetValue(HeapCensus.Key(t), out p))
+                    {
+                        sb.Append(t.Count - p[0]).Append('\t').Append(t.Bytes - p[1]);
+                    }
+                    else if (c.Previous != null)
+                    {
+                        sb.Append("new\tnew");
+                    }
+                    else
+                    {
+                        sb.Append('\t');
+                    }
+                    w.WriteLine(sb.ToString());
+                }
+            }
+            lock (o)
+            {
+                HeapCensusStats s = r.Stats;
+                o.WriteLine(pre + "stats\t0\t" + Clean(string.Format(Inv,
+                    "gc_ms={0:F1} stop_ms={1:F1} types_ms={2:F1} walk_ms={3:F1} owners_ms={4:F1} names_ms={5:F1} heap={6} free={7} types={8}/{9} retries={10} nonobject_distinct={11} nonobject_overflow={12} type_overflow={13} gc_no={14}",
+                    s.GcUs / 1000.0, s.StopUs / 1000.0, s.RefreshUs / 1000.0, s.EnumUs / 1000.0, s.OwnersUs / 1000.0, s.NamesUs / 1000.0, s.HeapBytes, s.FreeBytes,
+                    s.TypesSeen, s.TypesTotal, s.Retries, s.UnknownDistinct, s.UnknownOverflow, s.TypeOverflow, s.GcNoAfter))
+                    + "\t" + s.Objects + "\t" + s.Bytes + "\t\t");
+                for (int i = 0; i < r.Big.Count; i++)
+                {
+                    HeapBigRow b = r.Big[i];
+                    o.WriteLine(pre + "big\t" + b.Rank + "\t" + Clean(b.Type) + "\t1\t" + b.Bytes + "\t" + b.Referrers + "\t" + Clean(b.Chain));
+                }
+                for (int i = 0; i < r.Kinds.Count; i++)
+                {
+                    HeapKindRow k = r.Kinds[i];
+                    o.WriteLine(pre + "kind\t" + k.Kind + "\tkind" + k.Kind + "\t" + k.Count + "\t" + k.Bytes + "\t\t");
+                }
+                for (int i = 0; i < r.Unknown.Count; i++)
+                {
+                    HeapUnknownRow u = r.Unknown[i];
+                    o.WriteLine(pre + "nonobject\t" + u.Kind + "\t0x" + u.Key.ToString("x", Inv) + "\t" + u.Count + "\t" + u.Bytes + "\t\t");
+                }
+            }
+        }
+
         private static void WriteRssRows(string ts, double uptime)
         {
             StreamWriter w = W("rss");
@@ -1263,6 +1390,7 @@ namespace ProfLog
             Say(NativeProbe.GrowthLine());
             Say(NativeProbe.BundleLine());
             Say(MemLine(st));
+            Say(HeapParts.SummaryLine());
         }
 
         public static string MemLine(WorldState st)
@@ -1593,6 +1721,8 @@ namespace ProfLog
             o.Append(" | net=").Append(NetProbe.Enabled ? "on" : "off").Append(' ').Append(NetProbe.Applied.Count).Append('/').Append(NetProbe.Applied.Count + NetProbe.Failed.Count);
             o.Append(" buffs=").Append(BuffProbe.Enabled ? "on" : "off").Append(' ').Append(BuffProbe.Applied.Count).Append('/').Append(BuffProbe.Applied.Count + BuffProbe.Failed.Count);
             o.Append(" events=").Append(EventLog.Applied.Count).Append('/').Append(EventLog.Applied.Count + EventLog.Failed.Count);
+            o.Append(" | heap=").Append(HeapNative.Available ? "ok" : HeapNative.State);
+            o.Append(" parts every=").Append(HeapParts.EverySec).Append("s ").Append(HeapParts.State);
             return o.ToString();
         }
     }

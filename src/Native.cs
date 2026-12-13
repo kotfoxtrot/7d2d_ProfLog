@@ -132,6 +132,40 @@ namespace ProfLog
             }
         }
 
+        public static IntPtr Open(string file)
+        {
+            if (dlMode == 0)
+            {
+                try
+                {
+                    IntPtr r = dlopen_c(file, RtldNow);
+                    dlMode = 1;
+                    return r;
+                }
+                catch
+                {
+                    dlMode = 2;
+                }
+            }
+            try
+            {
+                return (dlMode == 1) ? dlopen_c(file, RtldNow) : dlopen_dl(file, RtldNow);
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
+        }
+
+        public static IntPtr SymOf(IntPtr handle, string name)
+        {
+            if (handle == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+            return DlSym(handle, name);
+        }
+
         private static IntPtr[] handles;
 
         public static string HandleSource = "none";
