@@ -6,14 +6,29 @@ namespace ProfLog
 
         public static void Pre(out long __state)
         {
+            long now = Counters.Now();
+            if (FrameClock.DrivenByPhases)
+            {
+                try
+                {
+                    PhaseProbe.CheckAlive(now);
+                }
+                catch
+                {
+                    FrameClock.DrivenByPhases = false;
+                }
+            }
+            else
+            {
+                FrameClock.Boundary(now, -1L);
+            }
+
             if (!Counters.On)
             {
                 lastEntry = 0L;
                 __state = 0L;
                 return;
             }
-
-            long now = Counters.Now();
             long prev = lastEntry;
             lastEntry = now;
             if (prev != 0L)
@@ -34,6 +49,13 @@ namespace ProfLog
                 Counters.Add(Pr.UpdateOuter, __state);
             }
             NativeProbe.Tick();
+            try
+            {
+                StateReader.MainTick();
+            }
+            catch
+            {
+            }
         }
 
         public static void Reset()

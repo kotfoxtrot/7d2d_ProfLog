@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -9,6 +10,14 @@ using UnityEngine.Profiling;
 
 namespace ProfLog
 {
+    public sealed class NameRow
+    {
+        public string Type;
+        public string Key;
+        public long Count;
+        public long Delta;
+    }
+
     public static class NativeProbe
     {
         private sealed class Kind
@@ -16,12 +25,18 @@ namespace ProfLog
             public string Short;
             public string Full;
             public Type T;
+            public bool Component;
+            public int NameMode;
             public long Count;
+            public long Active = -1L;
+            public long Busy = -1L;
             public long Bytes;
             public long PrevCount;
             public long PrevBytes;
             public double ScanMs;
             public bool Sized;
+            public Dictionary<string, int> PrevNames;
+            public List<NameRow> NameRows;
         }
 
         public const int IdxMesh = 0;
@@ -29,10 +44,9 @@ namespace ProfLog
         public const int IdxMaterial = 5;
         public const int IdxShader = 6;
         public const int IdxGameObject = 7;
-        public const int IdxTransform = 8;
-        public const int IdxAnimClip = 11;
+        public const int IdxAnimClip = 10;
 
-        private static readonly string[] FullNames =
+        private static readonly string[] AssetFull =
         {
             "UnityEngine.Mesh",
             "UnityEngine.Texture2D",
@@ -42,7 +56,6 @@ namespace ProfLog
             "UnityEngine.Material",
             "UnityEngine.Shader",
             "UnityEngine.GameObject",
-            "UnityEngine.Transform",
             "UnityEngine.Sprite",
             "UnityEngine.AudioClip",
             "UnityEngine.AnimationClip",
@@ -51,11 +64,18 @@ namespace ProfLog
             "UnityEngine.Font"
         };
 
-        private static readonly string[] ShortNames =
+        private static readonly string[] AssetShort =
         {
             "mesh", "tex2d", "tex2darr", "cubemap", "rendertex",
-            "material", "shader", "gameobject", "transform", "sprite",
+            "material", "shader", "gameobject", "sprite",
             "audioclip", "animclip", "scriptableobj", "textasset", "font"
+        };
+
+        private static readonly int[] AssetNameMode =
+        {
+            1, 0, 0, 0, 0,
+            1, 0, 0, 0,
+            0, 0, 2, 0, 0
         };
 
         private const int TopN = 12;
@@ -68,6 +88,9 @@ namespace ProfLog
         public static volatile int CheckEveryFrames = 40;
         public static volatile int SizeCap = 300000;
         public static volatile bool TrackNames = true;
+        public static volatile bool Components = true;
+        public static volatile int NameTop = 25;
+        public static volatile int NameGrowthTop = 15;
         public static volatile int WarnMs = 500;
 
         public static volatile bool Faulted;
@@ -80,8 +103,14 @@ namespace ProfLog
 
         public static long Censuses;
         private static double lastCensusMs;
+        private static double lastStepMaxMs;
         private static int lastBundles;
         private static string lastBundleList = "";
+
+        private static int step = -1;
+        private static double censusSum;
+        private static double censusStepMax;
+        private static string censusSlowest = "";
 
         private static readonly long[] topBytes = new long[TopN];
         private static readonly string[] topLabel = new string[TopN];
@@ -106,6 +135,11 @@ namespace ProfLog
             get { return kinds != null && kinds.Length > 0; }
         }
 
+        public static bool InProgress
+        {
+            get { return step >= 0; }
+        }
+
         public static double SecondsSinceCensus
         {
             get
@@ -127,21 +161,46 @@ namespace ProfLog
             initDone = true;
             try
             {
-                Kind[] k = new Kind[FullNames.Length];
-                for (int i = 0; i < FullNames.Length; i++)
+                List<Kind> k = new List<Kind>(32);
+                for (int i = 0; i < AssetFull.Length; i++)
                 {
                     Kind e = new Kind();
-                    e.Short = ShortNames[i];
-                    e.Full = FullNames[i];
-                    e.T = ResolveType(FullNames[i]);
-                    k[i] = e;
+                    e.Short = AssetShort[i];
+                    e.Full = AssetFull[i];
+                    e.T = ResolveType(AssetFull[i]);
+                    e.NameMode = AssetNameMode[i];
+                    k.Add(e);
                 }
-                kinds = k;
+                AddComponent(k, "animator", typeof(Animator), 0);
+                AddComponent(k, "rigidbody", typeof(Rigidbody), 0);
+                AddComponent(k, "charctrl", typeof(CharacterController), 0);
+                AddComponent(k, "meshcollider", typeof(MeshCollider), 0);
+                AddComponent(k, "boxcollider", typeof(BoxCollider), 0);
+                AddComponent(k, "capsulecollider", typeof(CapsuleCollider), 0);
+                AddComponent(k, "spherecollider", typeof(SphereCollider), 0);
+                AddComponent(k, "meshrenderer", typeof(MeshRenderer), 0);
+                AddComponent(k, "skinnedmesh", typeof(SkinnedMeshRenderer), 0);
+                AddComponent(k, "particlesys", typeof(ParticleSystem), 0);
+                AddComponent(k, "audiosource", typeof(AudioSource), 0);
+                AddComponent(k, "light", typeof(Light), 0);
+                AddComponent(k, "monobehaviour", typeof(MonoBehaviour), 2);
+                kinds = k.ToArray();
             }
             catch (Exception ex)
             {
                 Fault(ex);
             }
+        }
+
+        private static void AddComponent(List<Kind> k, string shortName, Type t, int nameMode)
+        {
+            Kind e = new Kind();
+            e.Short = shortName;
+            e.Full = t.FullName;
+            e.T = t;
+            e.Component = true;
+            e.NameMode = nameMode;
+            k.Add(e);
         }
 
         private static Type ResolveType(string full)
@@ -187,19 +246,23 @@ namespace ProfLog
             {
                 return;
             }
-            int period = CheckEveryFrames;
-            if (period < 1)
-            {
-                period = 1;
-            }
-            if (++frameTick < period)
-            {
-                return;
-            }
-            frameTick = 0;
-
             try
             {
+                if (step >= 0)
+                {
+                    RunStep();
+                    return;
+                }
+                int period = CheckEveryFrames;
+                if (period < 1)
+                {
+                    period = 1;
+                }
+                if (++frameTick < period)
+                {
+                    return;
+                }
+                frameTick = 0;
                 long now = Stopwatch.GetTimestamp();
                 if (lastRunTicks != 0L)
                 {
@@ -209,10 +272,11 @@ namespace ProfLog
                         return;
                     }
                 }
-                Run(now);
+                Begin(now);
             }
             catch (Exception ex)
             {
+                step = -1;
                 Fault(ex);
             }
         }
@@ -226,26 +290,34 @@ namespace ProfLog
                 {
                     return "no types resolved";
                 }
-                Run(Stopwatch.GetTimestamp());
+                if (step < 0)
+                {
+                    Begin(Stopwatch.GetTimestamp());
+                }
+                while (step >= 0)
+                {
+                    RunStep();
+                }
                 return SummaryLine();
             }
             catch (Exception ex)
             {
+                step = -1;
                 return "failed: " + ex.Message;
             }
         }
 
-        private static void Run(long now)
+        private static void Begin(long now)
         {
             Init();
             if (kinds == null)
             {
                 return;
             }
-
             lastRunTicks = now;
-            long t0 = Stopwatch.GetTimestamp();
-
+            censusSum = 0.0;
+            censusStepMax = 0.0;
+            censusSlowest = "";
             lock (stateLock)
             {
                 topUsed = 0;
@@ -254,118 +326,359 @@ namespace ProfLog
                     topBytes[i] = 0L;
                     topLabel[i] = null;
                 }
-
-                for (int i = 0; i < kinds.Length; i++)
-                {
-                    Scan(kinds[i]);
-                }
-
-                ReadBundles();
-                Censuses++;
-                lastCensusMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
             }
-
-            if (Censuses == 1L || lastCensusMs > WarnMs)
-            {
-                Log.Out(string.Format(Inv, "[ProfLog] native census #{0} took {1:F0}ms, bundles={2}, {3}",
-                    Censuses, lastCensusMs, lastBundles, SlowestTypes()));
-            }
+            step = 0;
         }
 
-        private static string SlowestTypes()
+        private static void RunStep()
         {
             if (kinds == null)
             {
-                return "";
+                step = -1;
+                return;
             }
-            bool[] used = new bool[kinds.Length];
-            StringBuilder b = new StringBuilder(128);
-            for (int n = 0; n < 3; n++)
+            if (step < kinds.Length)
             {
-                int best = -1;
-                double bestMs = 0.0;
-                for (int i = 0; i < kinds.Length; i++)
+                Kind k = kinds[step];
+                step++;
+                if (k.Component && !Components)
                 {
-                    if (used[i] || kinds[i].T == null || kinds[i].ScanMs <= bestMs)
-                    {
-                        continue;
-                    }
-                    best = i;
-                    bestMs = kinds[i].ScanMs;
+                    return;
                 }
-                if (best < 0)
+                long t0 = Stopwatch.GetTimestamp();
+                Scan(k);
+                double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                censusSum += ms;
+                if (ms > censusStepMax)
                 {
-                    break;
+                    censusStepMax = ms;
+                    censusSlowest = k.Short;
                 }
-                used[best] = true;
-                if (b.Length > 0)
-                {
-                    b.Append(' ');
-                }
-                b.Append(kinds[best].Short).Append('=').Append(bestMs.ToString("F0", Inv)).Append("ms");
+                return;
             }
-            return b.ToString();
+
+            long tb = Stopwatch.GetTimestamp();
+            ReadBundles();
+            censusSum += (Stopwatch.GetTimestamp() - tb) * 1000.0 / Stopwatch.Frequency;
+            lock (stateLock)
+            {
+                lastCensusMs = censusSum;
+                lastStepMaxMs = censusStepMax;
+                Censuses++;
+            }
+            step = -1;
+
+            string line = string.Format(Inv, "census #{0} total={1:F0}ms max_step={2:F0}ms ({3}) types={4} bundles={5}",
+                Censuses, lastCensusMs, lastStepMaxMs, censusSlowest, ResolvedCount(), lastBundles);
+            EventLog.Add("census", line, lastCensusMs);
+            if (Censuses == 1L || lastStepMaxMs > WarnMs)
+            {
+                Log.Out("[ProfLog] native " + line);
+            }
         }
 
         private static void Scan(Kind k)
         {
-            k.PrevCount = k.Count;
-            k.PrevBytes = k.Bytes;
-            k.Count = 0L;
-            k.Bytes = 0L;
-            k.Sized = false;
-            k.ScanMs = 0.0;
-            if (k.T == null)
-            {
-                return;
-            }
-
+            long count = 0L;
+            long bytes = 0L;
+            long active = -1L;
+            long busy = -1L;
+            bool sized = false;
+            List<NameRow> nameRows = null;
+            Dictionary<string, int> names = null;
             long t0 = Stopwatch.GetTimestamp();
-            try
+
+            if (k.T != null)
             {
-                UnityEngine.Object[] all = Resources.FindObjectsOfTypeAll(k.T);
-                if (all == null)
+                try
                 {
-                    return;
-                }
-                k.Count = all.Length;
-                int cap = SizeCap;
-                if (cap > 0 && all.Length <= cap)
-                {
-                    k.Sized = true;
-                    long sum = 0L;
-                    for (int i = 0; i < all.Length; i++)
+                    UnityEngine.Object[] all = k.Component
+                        ? UnityEngine.Object.FindObjectsByType(k.T, FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+                        : Resources.FindObjectsOfTypeAll(k.T);
+                    if (all != null)
                     {
-                        UnityEngine.Object o = all[i];
-                        if (o == null)
+                        count = all.Length;
+                        if (TrackNames && k.NameMode != 0)
                         {
-                            continue;
+                            names = new Dictionary<string, int>(256);
                         }
-                        long b = 0L;
-                        try
+                        if (k.Component)
                         {
-                            b = Profiler.GetRuntimeMemorySizeLong(o);
+                            CountFlags(k.Short, all, out active, out busy);
                         }
-                        catch
+                        int cap = SizeCap;
+                        bool size = !k.Component && cap > 0 && all.Length <= cap;
+                        sized = size;
+                        for (int i = 0; i < all.Length; i++)
                         {
-                        }
-                        if (b <= 0L)
-                        {
-                            continue;
-                        }
-                        sum += b;
-                        if (TrackNames && b > topBytes[TopN - 1])
-                        {
-                            OfferTop(k.Short, o, b);
+                            UnityEngine.Object o = all[i];
+                            if (o == null)
+                            {
+                                continue;
+                            }
+                            if (names != null)
+                            {
+                                string key;
+                                try
+                                {
+                                    key = (k.NameMode == 1) ? o.name : o.GetType().FullName;
+                                }
+                                catch
+                                {
+                                    key = "?";
+                                }
+                                if (string.IsNullOrEmpty(key))
+                                {
+                                    key = "(unnamed)";
+                                }
+                                int c;
+                                names.TryGetValue(key, out c);
+                                names[key] = c + 1;
+                            }
+                            if (!size)
+                            {
+                                continue;
+                            }
+                            long b = 0L;
+                            try
+                            {
+                                b = Profiler.GetRuntimeMemorySizeLong(o);
+                            }
+                            catch
+                            {
+                            }
+                            if (b <= 0L)
+                            {
+                                continue;
+                            }
+                            bytes += b;
+                            if (TrackNames && b > topBytes[TopN - 1])
+                            {
+                                lock (stateLock)
+                                {
+                                    OfferTop(k.Short, o, b);
+                                }
+                            }
                         }
                     }
-                    k.Bytes = sum;
+                }
+                catch
+                {
+                }
+            }
+
+            if (names != null)
+            {
+                nameRows = BuildNameRows(k, names);
+            }
+
+            double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+            lock (stateLock)
+            {
+                k.PrevCount = k.Count;
+                k.PrevBytes = k.Bytes;
+                k.Count = count;
+                k.Bytes = bytes;
+                k.Active = active;
+                k.Busy = busy;
+                k.Sized = sized;
+                k.ScanMs = ms;
+                if (names != null)
+                {
+                    k.PrevNames = names;
+                    k.NameRows = nameRows;
+                }
+            }
+        }
+
+        private static void CountFlags(string shortName, UnityEngine.Object[] all, out long active, out long busy)
+        {
+            active = 0L;
+            busy = -1L;
+            try
+            {
+                switch (shortName)
+                {
+                    case "animator":
+                        busy = 0L;
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            Animator a = all[i] as Animator;
+                            if (a == null || !a.isActiveAndEnabled)
+                            {
+                                continue;
+                            }
+                            active++;
+                            if (a.cullingMode == AnimatorCullingMode.AlwaysAnimate)
+                            {
+                                busy++;
+                            }
+                        }
+                        break;
+                    case "rigidbody":
+                        busy = 0L;
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            Rigidbody r = all[i] as Rigidbody;
+                            if (r == null)
+                            {
+                                continue;
+                            }
+                            active++;
+                            if (!r.isKinematic && !r.IsSleeping())
+                            {
+                                busy++;
+                            }
+                        }
+                        break;
+                    case "skinnedmesh":
+                        busy = 0L;
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            SkinnedMeshRenderer s = all[i] as SkinnedMeshRenderer;
+                            if (s == null || !s.enabled)
+                            {
+                                continue;
+                            }
+                            active++;
+                            if (s.updateWhenOffscreen)
+                            {
+                                busy++;
+                            }
+                        }
+                        break;
+                    case "particlesys":
+                        busy = 0L;
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            ParticleSystem p = all[i] as ParticleSystem;
+                            if (p == null)
+                            {
+                                continue;
+                            }
+                            active++;
+                            if (p.isPlaying)
+                            {
+                                busy++;
+                            }
+                        }
+                        break;
+                    case "audiosource":
+                        busy = 0L;
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            AudioSource s = all[i] as AudioSource;
+                            if (s == null || !s.isActiveAndEnabled)
+                            {
+                                continue;
+                            }
+                            active++;
+                            if (s.isPlaying)
+                            {
+                                busy++;
+                            }
+                        }
+                        break;
+                    default:
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            UnityEngine.Object o = all[i];
+                            Behaviour b = o as Behaviour;
+                            if (b != null)
+                            {
+                                if (b.isActiveAndEnabled)
+                                {
+                                    active++;
+                                }
+                                continue;
+                            }
+                            Collider c = o as Collider;
+                            if (c != null)
+                            {
+                                if (c.enabled)
+                                {
+                                    active++;
+                                }
+                                continue;
+                            }
+                            Renderer r = o as Renderer;
+                            if (r != null)
+                            {
+                                if (r.enabled)
+                                {
+                                    active++;
+                                }
+                                continue;
+                            }
+                            if (o != null)
+                            {
+                                active++;
+                            }
+                        }
+                        break;
                 }
             }
             catch
             {
             }
-            k.ScanMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+        }
+
+        private static List<NameRow> BuildNameRows(Kind k, Dictionary<string, int> names)
+        {
+            List<KeyValuePair<string, int>> byCount = new List<KeyValuePair<string, int>>(names);
+            byCount.Sort((a, b) => b.Value.CompareTo(a.Value));
+            Dictionary<string, int> prev = k.PrevNames;
+            List<NameRow> rows = new List<NameRow>(64);
+            HashSet<string> seen = new HashSet<string>();
+            int top = Math.Min(byCount.Count, Math.Max(0, NameTop));
+            for (int i = 0; i < top; i++)
+            {
+                rows.Add(MakeRow(k.Short, byCount[i].Key, byCount[i].Value, prev));
+                seen.Add(byCount[i].Key);
+            }
+            if (prev != null)
+            {
+                List<NameRow> growth = new List<NameRow>(64);
+                foreach (KeyValuePair<string, int> kv in names)
+                {
+                    if (seen.Contains(kv.Key))
+                    {
+                        continue;
+                    }
+                    int p;
+                    prev.TryGetValue(kv.Key, out p);
+                    if (kv.Value > p)
+                    {
+                        growth.Add(MakeRow(k.Short, kv.Key, kv.Value, prev));
+                    }
+                }
+                growth.Sort((a, b) => b.Delta.CompareTo(a.Delta));
+                int gt = Math.Min(growth.Count, Math.Max(0, NameGrowthTop));
+                for (int i = 0; i < gt; i++)
+                {
+                    rows.Add(growth[i]);
+                }
+            }
+            return rows;
+        }
+
+        private static NameRow MakeRow(string type, string key, int count, Dictionary<string, int> prev)
+        {
+            NameRow r = new NameRow();
+            r.Type = type;
+            r.Key = key;
+            r.Count = count;
+            if (prev != null)
+            {
+                int p;
+                prev.TryGetValue(key, out p);
+                r.Delta = count - p;
+            }
+            else
+            {
+                r.Delta = count;
+            }
+            return r;
         }
 
         private static void OfferTop(string typeShort, UnityEngine.Object o, long bytes)
@@ -400,8 +713,8 @@ namespace ProfLog
 
         private static void ReadBundles()
         {
-            lastBundles = 0;
-            lastBundleList = "";
+            int count = 0;
+            string list = "";
             if (!bundleInitDone)
             {
                 bundleInitDone = true;
@@ -418,43 +731,42 @@ namespace ProfLog
                 {
                 }
             }
-            if (abmInstance == null || abmDict == null)
+            if (abmInstance != null && abmDict != null)
             {
-                return;
-            }
-            try
-            {
-                object inst = abmInstance.GetValue(null);
-                if (inst == null)
+                try
                 {
-                    return;
-                }
-                IDictionary d = abmDict.GetValue(inst) as IDictionary;
-                if (d == null)
-                {
-                    return;
-                }
-                lastBundles = d.Count;
-                StringBuilder b = new StringBuilder(256);
-                int n = 0;
-                foreach (object key in d.Keys)
-                {
-                    if (n >= 40)
+                    object inst = abmInstance.GetValue(null);
+                    IDictionary d = (inst != null) ? abmDict.GetValue(inst) as IDictionary : null;
+                    if (d != null)
                     {
-                        b.Append(" ...");
-                        break;
+                        count = d.Count;
+                        StringBuilder b = new StringBuilder(256);
+                        int n = 0;
+                        foreach (object key in d.Keys)
+                        {
+                            if (n >= 40)
+                            {
+                                b.Append(" ...");
+                                break;
+                            }
+                            if (n > 0)
+                            {
+                                b.Append(' ');
+                            }
+                            b.Append(Basename(key as string));
+                            n++;
+                        }
+                        list = b.ToString();
                     }
-                    if (n > 0)
-                    {
-                        b.Append(' ');
-                    }
-                    b.Append(Basename(key as string));
-                    n++;
                 }
-                lastBundleList = b.ToString();
+                catch
+                {
+                }
             }
-            catch
+            lock (stateLock)
             {
+                lastBundles = count;
+                lastBundleList = list;
             }
         }
 
@@ -499,7 +811,7 @@ namespace ProfLog
             return null;
         }
 
-        public static bool CopyRow(int i, out long count, out long bytes, out long dCount, out long dBytes, out bool sized, out double scanMs)
+        public static bool CopyRow(int i, out long count, out long bytes, out long dCount, out long dBytes, out bool sized, out double scanMs, out long active, out long busy)
         {
             count = 0L;
             bytes = 0L;
@@ -507,6 +819,8 @@ namespace ProfLog
             dBytes = 0L;
             sized = false;
             scanMs = 0.0;
+            active = -1L;
+            busy = -1L;
             if (kinds == null || i < 0 || i >= kinds.Length)
             {
                 return false;
@@ -514,7 +828,7 @@ namespace ProfLog
             lock (stateLock)
             {
                 Kind k = kinds[i];
-                if (k.T == null)
+                if (k.T == null || (k.Component && !Components))
                 {
                     return false;
                 }
@@ -524,16 +838,39 @@ namespace ProfLog
                 dBytes = k.Bytes - k.PrevBytes;
                 sized = k.Sized;
                 scanMs = k.ScanMs;
+                active = k.Active;
+                busy = k.Busy;
             }
             return true;
         }
 
-        public static void Snapshot(out long totalCount, out long totalBytes, out int bundles, out double censusMs, out double ageSec)
+        public static List<NameRow> NameRows()
+        {
+            List<NameRow> all = new List<NameRow>(256);
+            if (kinds == null)
+            {
+                return all;
+            }
+            lock (stateLock)
+            {
+                for (int i = 0; i < kinds.Length; i++)
+                {
+                    if (kinds[i].NameRows != null)
+                    {
+                        all.AddRange(kinds[i].NameRows);
+                    }
+                }
+            }
+            return all;
+        }
+
+        public static void Snapshot(out long totalCount, out long totalBytes, out int bundles, out double censusMs, out double ageSec, out double stepMaxMs)
         {
             totalCount = 0L;
             totalBytes = 0L;
             bundles = 0;
             censusMs = 0.0;
+            stepMaxMs = 0.0;
             ageSec = SecondsSinceCensus;
             if (kinds == null)
             {
@@ -543,11 +880,16 @@ namespace ProfLog
             {
                 for (int i = 0; i < kinds.Length; i++)
                 {
+                    if (kinds[i].Component)
+                    {
+                        continue;
+                    }
                     totalCount += kinds[i].Count;
                     totalBytes += kinds[i].Bytes;
                 }
                 bundles = lastBundles;
                 censusMs = lastCensusMs;
+                stepMaxMs = lastStepMaxMs;
             }
         }
 
@@ -567,6 +909,26 @@ namespace ProfLog
                 return 0L;
             }
             return kinds[i].Bytes;
+        }
+
+        public static long CountByName(string shortName, out long active, out long busy)
+        {
+            active = -1L;
+            busy = -1L;
+            if (kinds == null)
+            {
+                return -1L;
+            }
+            for (int i = 0; i < kinds.Length; i++)
+            {
+                if (kinds[i].Short == shortName)
+                {
+                    active = kinds[i].Active;
+                    busy = kinds[i].Busy;
+                    return kinds[i].Count;
+                }
+            }
+            return -1L;
         }
 
         public static int Bundles
@@ -590,9 +952,10 @@ namespace ProfLog
             {
                 return "native: no census yet";
             }
-            StringBuilder b = new StringBuilder(320);
+            StringBuilder b = new StringBuilder(480);
             b.Append("native: bundles=").Append(lastBundles);
-            b.Append(" census=").Append(lastCensusMs.ToString("F0", Inv)).Append("ms age=");
+            b.Append(" census=").Append(lastCensusMs.ToString("F0", Inv)).Append("ms maxStep=");
+            b.Append(lastStepMaxMs.ToString("F0", Inv)).Append("ms age=");
             double age = SecondsSinceCensus;
             b.Append(age < 0.0 ? "n/a" : age.ToString("F0", Inv) + "s");
             lock (stateLock)
@@ -608,6 +971,14 @@ namespace ProfLog
                     if (k.Sized && k.Bytes > 0L)
                     {
                         b.Append('/').Append(Mb(k.Bytes).ToString("F1", Inv)).Append("MB");
+                    }
+                    if (k.Component && k.Active >= 0L)
+                    {
+                        b.Append(" act=").Append(k.Active);
+                        if (k.Busy >= 0L)
+                        {
+                            b.Append(" busy=").Append(k.Busy);
+                        }
                     }
                     long d = k.Count - k.PrevCount;
                     if (d != 0L && k.PrevCount != 0L)
@@ -642,6 +1013,30 @@ namespace ProfLog
             return b.ToString();
         }
 
+        public static string GrowthLine()
+        {
+            List<NameRow> rows = NameRows();
+            rows.Sort((a, b) => b.Delta.CompareTo(a.Delta));
+            StringBuilder b = new StringBuilder(256);
+            b.Append("native growth:");
+            int shown = 0;
+            for (int i = 0; i < rows.Count && shown < 8; i++)
+            {
+                if (rows[i].Delta <= 0L)
+                {
+                    break;
+                }
+                b.Append(' ').Append(rows[i].Type).Append(':').Append(rows[i].Key).Append('=').Append(rows[i].Count);
+                b.Append(" +").Append(rows[i].Delta);
+                shown++;
+            }
+            if (shown == 0)
+            {
+                b.Append(" none");
+            }
+            return b.ToString();
+        }
+
         public static string BundleLine()
         {
             return "native bundles: " + lastBundles + (lastBundleList.Length > 0 ? " [" + lastBundleList + "]" : "");
@@ -652,7 +1047,9 @@ namespace ProfLog
             return "enabled=" + (Enabled ? "on" : "off")
                 + " every=" + IntervalSec + "s check=" + CheckEveryFrames + "f"
                 + " sizeCap=" + SizeCap + " names=" + (TrackNames ? "on" : "off")
+                + " components=" + (Components ? "on" : "off")
                 + " types=" + ResolvedCount() + "/" + TypeCount
+                + (InProgress ? " in-progress step=" + step : "")
                 + (Faulted ? " FAULTED(" + FaultReason + ")" : "");
         }
 

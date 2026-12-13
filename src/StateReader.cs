@@ -340,9 +340,32 @@ namespace ProfLog
             return s;
         }
 
+        private static string envCache = "";
+        private static bool envRefreshed;
+
         public static string Environment()
         {
-            StringBuilder sb = new StringBuilder(512);
+            if (Counters.MainThreadId < 0 || Counters.IsMain())
+            {
+                envCache = BuildEnvironment();
+            }
+            return envCache;
+        }
+
+        public static void MainTick()
+        {
+            if (envRefreshed || Sampler.Rows < 1L)
+            {
+                return;
+            }
+            envRefreshed = true;
+            envCache = BuildEnvironment();
+            Sampler.Say("env@running: " + envCache);
+        }
+
+        private static string BuildEnvironment()
+        {
+            StringBuilder sb = new StringBuilder(1024);
             try
             {
                 sb.Append("processorCount=").Append(SystemInfo.processorCount);
@@ -430,6 +453,25 @@ namespace ProfLog
             catch
             {
             }
+
+            try
+            {
+                sb.Append(" fixedDeltaTime=").Append(Time.fixedDeltaTime.ToString("F4", System.Globalization.CultureInfo.InvariantCulture));
+                sb.Append(" maximumDeltaTime=").Append(Time.maximumDeltaTime.ToString("F4", System.Globalization.CultureInfo.InvariantCulture));
+                sb.Append(" vSyncCount=").Append(QualitySettings.vSyncCount);
+                sb.Append(" physicsSimulation=").Append(Physics.simulationMode);
+            }
+            catch
+            {
+            }
+
+            sb.Append(' ').Append(GcProbe.Describe());
+            sb.Append(" phases=").Append(PhaseProbe.State.Replace(' ', '_'));
+            sb.Append(" threadCpu=").Append(Native.CpuOk);
+            sb.Append(" entityPatches=").Append(BehaviourProbe.EntityPatched).Append('/').Append(BehaviourProbe.EntityFailed.Count).Append("failed");
+            sb.Append(" netPatches=").Append(NetProbe.Applied.Count).Append('/').Append(NetProbe.Failed.Count).Append("failed");
+            sb.Append(" buffPatches=").Append(BuffProbe.Applied.Count).Append('/').Append(BuffProbe.Failed.Count).Append("failed");
+            sb.Append(" eventHooks=").Append(EventLog.Applied.Count).Append('/').Append(EventLog.Failed.Count).Append("failed");
 
             return sb.ToString();
         }

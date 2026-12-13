@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using UnityEngine.Scripting;
 
 namespace ProfLog
@@ -43,8 +45,294 @@ namespace ProfLog
                 + "proflog native on|off   enable or disable the periodic census\n"
                 + "proflog native every <sec>  seconds between censuses, default 300\n"
                 + "proflog native cap <n>  skip byte sizing for a type with more than n objects, default 300000\n"
-                + "proflog native names on|off  collect the top objects by native size, on by default\n"
-                + "proflog bundles         list the AssetBundles currently held by AssetBundleManager";
+                + "proflog native names on|off  collect the top objects by native size and the name groups, on by default\n"
+                + "proflog native components on|off  census Animator, Rigidbody, colliders and other components, on by default\n"
+                + "proflog bundles         list the AssetBundles currently held by AssetBundleManager\n"
+                + "proflog phases          PlayerLoop subsystems of the last interval, ms per frame wall(cpu)\n"
+                + "proflog phases on|off   pause or resume the PlayerLoop markers\n"
+                + "proflog phases cpu on|off  main-thread CPU per subsystem, on by default\n"
+                + "proflog phases alloc on|off  allocated bytes per subsystem, on by default\n"
+                + "proflog spike <ms>      record frames at least this slow into the spikes TSV, default 100\n"
+                + "proflog spikes [n]      the last n recorded spike frames, default 5\n"
+                + "proflog frames          frame time distribution of the last interval\n"
+                + "proflog gc              Boehm collector state right now and the last interval\n"
+                + "proflog alloc on|off    allocated bytes per main-thread probe, on by default\n"
+                + "proflog entities        entity Unity callbacks and World.TickEntity by class, last interval\n"
+                + "proflog entities on|off enable or disable the entity callback timing\n"
+                + "proflog scripts on|off  time Update/FixedUpdate/LateUpdate of every other MonoBehaviour, patched a few ms per frame\n"
+                + "proflog scripts budget <ms>  patching budget per frame for scripts on|off, default 4\n"
+                + "proflog net             network packages by type, last interval\n"
+                + "proflog net on|off      enable or disable the package timing\n"
+                + "proflog buffs           buff and MinEvent cost, last interval\n"
+                + "proflog buffs on|off    enable or disable the buff timing\n"
+                + "proflog rss             /proc status, mallinfo2 and the last smaps breakdown\n"
+                + "proflog rss now         run an smaps breakdown at the next sample\n"
+                + "proflog rss every <sec> seconds between smaps breakdowns, 0 disables, default 300\n"
+                + "proflog rss mallinfo <sec>  seconds between mallinfo2 reads, 0 disables, default 60\n"
+                + "proflog events [n]      the last n journal events, default 15";
+        }
+
+        private static bool OnOff(List<string> p, int idx, out bool v)
+        {
+            v = false;
+            if (p.Count <= idx)
+            {
+                return false;
+            }
+            string s = p[idx].ToLowerInvariant();
+            if (s == "on")
+            {
+                v = true;
+                return true;
+            }
+            if (s == "off")
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static int IntArg(List<string> p, int idx, int def)
+        {
+            int v;
+            if (p.Count > idx && int.TryParse(p[idx], out v))
+            {
+                return v;
+            }
+            return def;
+        }
+
+        private static bool ExecuteExtra(string a, List<string> p)
+        {
+            bool v;
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            switch (a)
+            {
+                case "phases":
+                    if (p.Count >= 2 && p[1].ToLowerInvariant() == "cpu" && OnOff(p, 2, out v))
+                    {
+                        PhaseProbe.CpuOn = v;
+                        Out("phase cpu " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    if (p.Count >= 2 && p[1].ToLowerInvariant() == "alloc" && OnOff(p, 2, out v))
+                    {
+                        PhaseProbe.AllocOn = v;
+                        Out("phase alloc " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    if (OnOff(p, 1, out v))
+                    {
+                        PhaseProbe.Enabled = v;
+                        FrameClock.DrivenByPhases = v && PhaseProbe.Installed;
+                        Out("phases " + (v ? "on" : "off") + ", frame clock " + (FrameClock.DrivenByPhases ? "playerloop" : "gamemanager"));
+                        return true;
+                    }
+                    Out(PhaseProbe.State + (PhaseProbe.Enabled ? "" : " (paused)") + " cpu=" + PhaseProbe.CpuOn + " alloc=" + PhaseProbe.AllocOn);
+                    Out(Sampler.PhasesLine(20));
+                    return true;
+
+                case "spike":
+                    {
+                        int ms = IntArg(p, 1, -1);
+                        if (ms < 51)
+                        {
+                            Out("usage: proflog spike <ms>, minimum 51, currently " + SpikeRecorder.ThresholdMs);
+                            return true;
+                        }
+                        SpikeRecorder.ThresholdMs = ms;
+                        Out("spike threshold " + ms + "ms");
+                        return true;
+                    }
+
+                case "spikes":
+                    {
+                        SpikeRec[] rs = SpikeRecorder.Recent(Math.Max(1, IntArg(p, 1, 5)));
+                        if (rs.Length == 0)
+                        {
+                            Out("no spikes recorded");
+                            return true;
+                        }
+                        for (int i = 0; i < rs.Length; i++)
+                        {
+                            SpikeRec s = rs[i];
+                            double ago = (Stopwatch.GetTimestamp() - s.Ticks) / (double)Stopwatch.Frequency;
+                            Out(string.Format(inv, "{0:F0}s ago frame={1:F1}ms cpu={2:F1}ms gc={3}/{4}ms alloc={5:F0}KB ply={6} zom={7} ent={8} gm={9:F1}ms",
+                                ago, s.FrameMs, s.CpuMs, s.GcN, s.GcMs, s.AllocBytes / 1024.0, s.Players, s.Zombies, s.Entities,
+                                s.Probe.Length > (int)Pr.GmUpdate ? s.Probe[(int)Pr.GmUpdate] * Counters.TicksToMs : 0.0));
+                        }
+                        Out("lost=" + SpikeRecorder.Lost + ", full rows in " + Sampler.PathOf("spikes"));
+                        return true;
+                    }
+
+                case "frames":
+                    Out(Sampler.FramesLine());
+                    return true;
+
+                case "gc":
+                    Out(GcProbe.NowLine());
+                    Out(Sampler.GcLine());
+                    Out(GcProbe.Describe());
+                    return true;
+
+                case "alloc":
+                    if (OnOff(p, 1, out v))
+                    {
+                        GcProbe.AllocProbes = v;
+                        Out("probe alloc " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    Out("usage: proflog alloc on|off, currently " + (GcProbe.AllocProbes ? "on" : "off"));
+                    return true;
+
+                case "entities":
+                    if (OnOff(p, 1, out v))
+                    {
+                        BehaviourProbe.Enabled = v;
+                        Out("entity timing " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    Out("patched=" + BehaviourProbe.EntityPatched + " failed=" + BehaviourProbe.EntityFailed.Count);
+                    for (int i = 0; i < BehaviourProbe.EntityFailed.Count && i < 10; i++)
+                    {
+                        Out("  " + BehaviourProbe.EntityFailed[i]);
+                    }
+                    Out(Sampler.EntitiesLine());
+                    return true;
+
+                case "scripts":
+                    if (p.Count >= 3 && p[1].ToLowerInvariant() == "budget")
+                    {
+                        int b = IntArg(p, 2, -1);
+                        if (b < 1 || b > 50)
+                        {
+                            Out("usage: proflog scripts budget <1..50 ms>");
+                            return true;
+                        }
+                        BehaviourProbe.ScriptsBudgetMs = b;
+                        Out("scripts patch budget " + b + "ms per frame");
+                        return true;
+                    }
+                    if (OnOff(p, 1, out v))
+                    {
+                        Out(BehaviourProbe.RequestScripts(v));
+                        return true;
+                    }
+                    Out("scripts " + BehaviourProbe.ScriptsState);
+                    return true;
+
+                case "net":
+                    if (OnOff(p, 1, out v))
+                    {
+                        NetProbe.Enabled = v;
+                        Out("net timing " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    for (int i = 0; i < NetProbe.Applied.Count; i++)
+                    {
+                        Out("  ok " + NetProbe.Applied[i]);
+                    }
+                    for (int i = 0; i < NetProbe.Failed.Count; i++)
+                    {
+                        Out("  FAILED " + NetProbe.Failed[i]);
+                    }
+                    Out(Sampler.NetLine(10));
+                    return true;
+
+                case "buffs":
+                    if (OnOff(p, 1, out v))
+                    {
+                        BuffProbe.Enabled = v;
+                        Out("buff timing " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    for (int i = 0; i < BuffProbe.Failed.Count; i++)
+                    {
+                        Out("  FAILED " + BuffProbe.Failed[i]);
+                    }
+                    Out(Sampler.BuffsLine(12));
+                    return true;
+
+                case "rss":
+                    if (p.Count >= 2)
+                    {
+                        string b = p[1].ToLowerInvariant();
+                        if (b == "now")
+                        {
+                            MemProbe.SmapsRequested = true;
+                            Out("smaps breakdown at the next sample");
+                            return true;
+                        }
+                        if (b == "every")
+                        {
+                            int s = IntArg(p, 2, -1);
+                            if (s < 0 || (s > 0 && s < 30))
+                            {
+                                Out("usage: proflog rss every <sec>, 0 disables, minimum 30");
+                                return true;
+                            }
+                            MemProbe.SmapsEverySec = s;
+                            Out("smaps every " + s + "s");
+                            return true;
+                        }
+                        if (b == "mallinfo")
+                        {
+                            int s = IntArg(p, 2, -1);
+                            if (s < 0)
+                            {
+                                Out("usage: proflog rss mallinfo <sec>, 0 disables");
+                                return true;
+                            }
+                            MemProbe.MallinfoEverySec = s;
+                            Out("mallinfo2 every " + s + "s");
+                            return true;
+                        }
+                    }
+                    {
+                        ProcStatus ps = MemProbe.ReadStatus();
+                        Out(string.Format(inv, "status: rss={0:F0}MB anon={1:F0}MB file={2:F0}MB shmem={3:F0}MB swap={4:F0}MB hwm={5:F0}MB threads={6}",
+                            ps.RssKb / 1024.0, ps.AnonKb / 1024.0, ps.FileKb / 1024.0, ps.ShmemKb / 1024.0, ps.SwapKb / 1024.0, ps.HwmKb / 1024.0, ps.Threads));
+                        MallocState m = Sampler.LastMalloc;
+                        Out(m.Ok
+                            ? string.Format(inv, "malloc: arena={0:F0}MB mmap={1:F0}MB inuse={2:F0}MB free={3:F0}MB age={4:F0}s",
+                                m.ArenaBytes / 1048576.0, m.MmapBytes / 1048576.0, m.InUseBytes / 1048576.0, m.FreeBytes / 1048576.0, m.AgeSec)
+                            : "malloc: not read yet or unavailable");
+                        List<RssRow> rows = Sampler.LastRss;
+                        if (rows == null || rows.Count == 0)
+                        {
+                            Out("smaps: no breakdown yet, 'proflog rss now'");
+                            return true;
+                        }
+                        Out("smaps (" + MemProbe.LastSmapsMs.ToString("F0", inv) + "ms):");
+                        for (int i = 0; i < rows.Count && i < 40; i++)
+                        {
+                            RssRow r = rows[i];
+                            Out(string.Format(inv, "  {0,-10} {1,-40} rss={2,8:F1}MB anon={3,8:F1}MB swap={4,6:F1}MB maps={5}",
+                                r.Category, r.Name, r.RssKb / 1024.0, r.AnonKb / 1024.0, r.SwapKb / 1024.0, r.Mappings));
+                        }
+                        return true;
+                    }
+
+                case "events":
+                    {
+                        EventRec[] ev = EventLog.Recent(Math.Max(1, IntArg(p, 1, 15)));
+                        for (int i = 0; i < ev.Length; i++)
+                        {
+                            double ago = (Stopwatch.GetTimestamp() - ev[i].Ticks) / (double)Stopwatch.Frequency;
+                            Out(string.Format(inv, "{0,6:F0}s ago {1,-18} {2,8:F1}ms {3}", ago, ev[i].Name, ev[i].Ms, ev[i].Detail));
+                        }
+                        if (ev.Length == 0)
+                        {
+                            Out("no events yet");
+                        }
+                        for (int i = 0; i < EventLog.Failed.Count; i++)
+                        {
+                            Out("  hook FAILED " + EventLog.Failed[i]);
+                        }
+                        return true;
+                    }
+            }
+            return false;
         }
 
         private static void Out(string s)
@@ -114,10 +402,16 @@ namespace ProfLog
 
                 if (a == "where")
                 {
-                    Out("probes  " + Sampler.ProbesPath);
-                    Out("threads " + Sampler.ThreadsPath);
-                    Out("summary " + Sampler.SummaryPath);
-                    Out("pools   " + Sampler.PoolsPath);
+                    string[] keys = Sampler.FileKeys();
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        Out(keys[i].PadRight(10) + " " + Sampler.PathOf(keys[i]));
+                    }
+                    return;
+                }
+
+                if (ExecuteExtra(a, _params))
+                {
                     return;
                 }
 
@@ -133,6 +427,30 @@ namespace ProfLog
                     {
                         Out("  " + PatchTable.Failed[i]);
                     }
+                    Out("entity callbacks patched " + BehaviourProbe.EntityPatched + ", failed " + BehaviourProbe.EntityFailed.Count);
+                    for (int i = 0; i < BehaviourProbe.EntityFailed.Count; i++)
+                    {
+                        Out("  " + BehaviourProbe.EntityFailed[i]);
+                    }
+                    List<string> ok = new List<string>();
+                    ok.AddRange(NetProbe.Applied);
+                    ok.AddRange(BuffProbe.Applied);
+                    ok.AddRange(EventLog.Applied);
+                    List<string> bad = new List<string>();
+                    bad.AddRange(NetProbe.Failed);
+                    bad.AddRange(BuffProbe.Failed);
+                    bad.AddRange(EventLog.Failed);
+                    Out("net/buff/event hooks applied " + ok.Count + ":");
+                    for (int i = 0; i < ok.Count; i++)
+                    {
+                        Out("  " + ok[i]);
+                    }
+                    Out("net/buff/event hooks failed " + bad.Count + ":");
+                    for (int i = 0; i < bad.Count; i++)
+                    {
+                        Out("  " + bad[i]);
+                    }
+                    Out("phases: " + PhaseProbe.State + " | gc: " + GcProbe.State + " | threadCpu=" + Native.CpuOk);
                     return;
                 }
 
@@ -174,6 +492,7 @@ namespace ProfLog
                         Out(NativeProbe.Describe());
                         Out(NativeProbe.SummaryLine());
                         Out(NativeProbe.TopLine());
+                        Out(NativeProbe.GrowthLine());
                         Out(NativeProbe.BundleLine());
                         Out("missing types: " + NativeProbe.MissingTypes());
                         return;
@@ -232,7 +551,13 @@ namespace ProfLog
                         Out("native name tracking " + (NativeProbe.TrackNames ? "on" : "off"));
                         return;
                     }
-                    Out("usage: proflog native [now|on|off|every <sec>|cap <n>|names on|off]");
+                    if (b == "components" && _params.Count >= 3)
+                    {
+                        NativeProbe.Components = _params[2].ToLowerInvariant() == "on";
+                        Out("native component census " + (NativeProbe.Components ? "on" : "off"));
+                        return;
+                    }
+                    Out("usage: proflog native [now|on|off|every <sec>|cap <n>|names on|off|components on|off]");
                     return;
                 }
 

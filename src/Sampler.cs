@@ -12,37 +12,126 @@ namespace ProfLog
     {
         private const long ClkTck = 100L;
 
+        private sealed class Tsv
+        {
+            public string Key;
+            public string Prefix;
+            public string Ext;
+            public string Path = "";
+            public StreamWriter W;
+        }
+
         public static volatile int IntervalSec = 10;
         public static volatile int SummaryEvery = 6;
         public static volatile bool Running;
-
-        public static string ProbesPath = "";
-        public static string ThreadsPath = "";
-        public static string SummaryPath = "";
-        public static string PoolsPath = "";
-        public static string NativePath = "";
         public static volatile bool PoolDetail = true;
         public static long Rows;
 
+        public static string ProbesPath
+        {
+            get { return PathOf("probes"); }
+        }
+
+        public static string ThreadsPath
+        {
+            get { return PathOf("threads"); }
+        }
+
+        public static string SummaryPath
+        {
+            get { return PathOf("summary"); }
+        }
+
+        public static string PoolsPath
+        {
+            get { return PathOf("pools"); }
+        }
+
+        public static string NativePath
+        {
+            get { return PathOf("native"); }
+        }
+
+        private static readonly Tsv[] files =
+        {
+            new Tsv { Key = "probes", Prefix = "proflog_probes_", Ext = ".tsv" },
+            new Tsv { Key = "threads", Prefix = "proflog_threads_", Ext = ".tsv" },
+            new Tsv { Key = "summary", Prefix = "proflog_summary_", Ext = ".log" },
+            new Tsv { Key = "pools", Prefix = "proflog_pools_", Ext = ".tsv" },
+            new Tsv { Key = "native", Prefix = "proflog_native_", Ext = ".tsv" },
+            new Tsv { Key = "names", Prefix = "proflog_names_", Ext = ".tsv" },
+            new Tsv { Key = "phases", Prefix = "proflog_phases_", Ext = ".tsv" },
+            new Tsv { Key = "behaviours", Prefix = "proflog_behaviours_", Ext = ".tsv" },
+            new Tsv { Key = "net", Prefix = "proflog_net_", Ext = ".tsv" },
+            new Tsv { Key = "buffs", Prefix = "proflog_buffs_", Ext = ".tsv" },
+            new Tsv { Key = "spikes", Prefix = "proflog_spikes_", Ext = ".tsv" },
+            new Tsv { Key = "events", Prefix = "proflog_events_", Ext = ".tsv" },
+            new Tsv { Key = "rss", Prefix = "proflog_rss_", Ext = ".tsv" }
+        };
+
         private static Thread worker;
         private static volatile bool stop;
-        private static StreamWriter probesWriter;
-        private static StreamWriter threadsWriter;
-        private static StreamWriter summaryWriter;
-        private static StreamWriter poolsWriter;
-        private static StreamWriter nativeWriter;
         private static long nativeSeen;
         private static int[] poolClassBuf;
+        private static int headerPhaseCount;
+        private static Pr[] allocCols = new Pr[0];
 
         private static readonly long[] tickBuf = new long[(int)Pr.MAX];
         private static readonly long[] callBuf = new long[(int)Pr.MAX];
         private static readonly long[] extraBuf = new long[(int)Ex.MAX];
+        private static readonly long[] allocBuf = new long[(int)Pr.MAX];
         private static readonly Dictionary<int, long> prevCpu = new Dictionary<int, long>(256);
-        private static readonly StringBuilder sb = new StringBuilder(8192);
+        private static readonly StringBuilder sb = new StringBuilder(16384);
         private static readonly int MainTid = Process.GetCurrentProcess().Id;
         private static double mainCpuMs;
 
+        public static FrameStats LastFrames;
+        public static GcInterval LastGc;
+        public static ProcStatus LastStatus;
+        public static MallocState LastMalloc;
+        public static PhaseInterval LastPhases;
+        public static List<BehaviourRow> LastBehaviours = new List<BehaviourRow>();
+        public static List<NetRow> LastNet = new List<NetRow>();
+        public static List<BuffRow> LastBuffs = new List<BuffRow>();
+        public static List<RssRow> LastRss = new List<RssRow>();
+        public static long LastFramesCount;
+        public static double LastIntervalSec;
+
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        private static Tsv F(string key)
+        {
+            for (int i = 0; i < files.Length; i++)
+            {
+                if (files[i].Key == key)
+                {
+                    return files[i];
+                }
+            }
+            return null;
+        }
+
+        private static StreamWriter W(string key)
+        {
+            Tsv t = F(key);
+            return (t != null) ? t.W : null;
+        }
+
+        public static string PathOf(string key)
+        {
+            Tsv t = F(key);
+            return (t != null) ? t.Path : "";
+        }
+
+        public static string[] FileKeys()
+        {
+            string[] r = new string[files.Length];
+            for (int i = 0; i < files.Length; i++)
+            {
+                r[i] = files[i].Key;
+            }
+            return r;
+        }
 
         public static void Start()
         {
@@ -65,31 +154,22 @@ namespace ProfLog
 
         public static void FlushNow()
         {
-            try
+            for (int i = 0; i < files.Length; i++)
             {
-                if (probesWriter != null)
+                try
                 {
-                    probesWriter.Flush();
+                    StreamWriter w = files[i].W;
+                    if (w != null)
+                    {
+                        lock (w)
+                        {
+                            w.Flush();
+                        }
+                    }
                 }
-                if (threadsWriter != null)
+                catch
                 {
-                    threadsWriter.Flush();
                 }
-                if (summaryWriter != null)
-                {
-                    summaryWriter.Flush();
-                }
-                if (poolsWriter != null)
-                {
-                    poolsWriter.Flush();
-                }
-                if (nativeWriter != null)
-                {
-                    nativeWriter.Flush();
-                }
-            }
-            catch
-            {
             }
         }
 
@@ -98,9 +178,13 @@ namespace ProfLog
             Log.Out("[ProfLog] " + line);
             try
             {
-                if (summaryWriter != null)
+                StreamWriter s = W("summary");
+                if (s != null)
                 {
-                    summaryWriter.WriteLine(DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv) + " " + line);
+                    lock (s)
+                    {
+                        s.WriteLine(DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv) + " " + line);
+                    }
                 }
             }
             catch
@@ -147,57 +231,101 @@ namespace ProfLog
             return dir;
         }
 
+        private static string Col(string s)
+        {
+            StringBuilder b = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                b.Append(char.IsLetterOrDigit(c) ? c : '_');
+            }
+            return b.ToString();
+        }
+
         private static void OpenWriters()
         {
             string dir = ResolveDir();
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", Inv);
-            ProbesPath = Path.Combine(dir, "proflog_probes_" + stamp + ".tsv");
-            ThreadsPath = Path.Combine(dir, "proflog_threads_" + stamp + ".tsv");
-            SummaryPath = Path.Combine(dir, "proflog_summary_" + stamp + ".log");
-            PoolsPath = Path.Combine(dir, "proflog_pools_" + stamp + ".tsv");
-            NativePath = Path.Combine(dir, "proflog_native_" + stamp + ".tsv");
+            for (int i = 0; i < files.Length; i++)
+            {
+                Tsv t = files[i];
+                t.Path = Path.Combine(dir, t.Prefix + stamp + t.Ext);
+                t.W = new StreamWriter(new FileStream(t.Path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
+            }
 
-            probesWriter = new StreamWriter(new FileStream(ProbesPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            threadsWriter = new StreamWriter(new FileStream(ThreadsPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            summaryWriter = new StreamWriter(new FileStream(SummaryPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            poolsWriter = new StreamWriter(new FileStream(PoolsPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            nativeWriter = new StreamWriter(new FileStream(NativePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            summaryWriter.WriteLine(DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv) + " env: " + StateReader.Environment());
+            List<Pr> ac = new List<Pr>();
+            for (int i = 0; i < (int)Pr.MAX; i++)
+            {
+                if (Probes.AllocTracked.Contains((Pr)i))
+                {
+                    ac.Add((Pr)i);
+                }
+            }
+            allocCols = ac.ToArray();
+            headerPhaseCount = PhaseProbe.PhaseCount;
 
-            probesWriter.WriteLine("# ProfLog probes");
-            probesWriter.WriteLine("# " + StateReader.Environment());
-            probesWriter.WriteLine("# columns <name>_n = calls in interval, <name>_ms = total wall ms inside that call site in interval");
-            probesWriter.WriteLine("# main-thread probes nest: GmUpdate > UpdateTick > WorldTick|TickEntities|CopyChunks|SendChunks|GroundAlign");
-            probesWriter.WriteLine("# TickEntities > TickEntity = full per-entity cost incl. subclass overrides, this is the reliable per-entity total");
-            probesWriter.WriteLine("# zombies are EntityZombie:EntityHuman:EntityEnemy:EntityAlive, so HumanUpdateLive is the outer live tick and OnUpdateLive is only its base part");
-            probesWriter.WriteLine("# PlayerUpdateLive is the same boundary for players; OnUpdateLive_n counts every EntityAlive incl. those two");
-            probesWriter.WriteLine("# UpdateTasks > MoveHelper|PathCalc; UpdateTasks and CanBeSeen both reach VoxelRaycast");
-            probesWriter.WriteLine("# UpdateTasks is patched on EntityAlive only; EntityDrone EntityVehicle EntityVulture EntityBandit EntityEnemyAnimal override it and are not counted there");
-            probesWriter.WriteLine("# WorldTick > BlockTicker|ChunkTeTick|AiDirector|SleeperTick; SendChunks > NetChunkSetup");
-            probesWriter.WriteLine("# worker-thread probes (not on main): CullExpired UpdateProtection DoSaveChunks LightChunk RegenChunk GenChunk TakeSnapshot RemoveChunks");
-            probesWriter.WriteLine("# DoSaveChunks > CullExpired > UpdateProtection|RemoveChunks; RemoveChunks also counted as ChunksRemoved");
-            probesWriter.WriteLine("# frame_ms_mean = GmUpdate_ms / GmUpdate_n; server frame cap is 20 fps = 50 ms");
-            probesWriter.WriteLine("# heap_mb rss_mb gc0 gc1 gc2 are absolute at sample time, not deltas");
-            probesWriter.WriteLine("# CullExpired decomposition: CullExpired_ms = CullLockWait + UpdateProtection + GroupTimestamps + scan + RemoveChunks");
-            probesWriter.WriteLine("# CullLockWait_ms is a separate prefix that times acquiring lock(chunksInSaveDir) just before the real method does");
-            probesWriter.WriteLine("# CullKeys CullResetReq CullProtLevels are SUMS over CullExpired calls in the interval, divide by CullLockWait_n for the mean");
-            probesWriter.WriteLine("# CullGroupDirty CullProtDirty count how many CullExpired calls found the respective dirty flag set");
-            probesWriter.WriteLine("# IsChunkInSave and GetChunkSyncRfm are the victims of that lock, they can run on any thread including main");
-            probesWriter.WriteLine("# FrameWall_ms/_n = true wall time between consecutive GameManager.Update entries, gaps over 2s are dropped");
-            probesWriter.WriteLine("# UpdateOuter wraps GameManager.Update with prefix Priority.First and postfix Priority.Last, so every other mod patch on Update is inside it");
-            probesWriter.WriteLine("# UpdateOuter_ms - GmUpdate_ms = cost of all foreign postfixes on GameManager.Update, PluginManager publishes GameUpdateEvent there");
-            probesWriter.WriteLine("# FrameWall - UpdateOuter - LateUpdate = engine work plus frame-cap sleep outside GameManager, join with the main thread row in the threads TSV to split those two");
-            probesWriter.WriteLine("# MultiBlockMain is MultiBlockManager.MainThreadUpdate called from World.OnUpdateTick, also outermost, so MaxChunkAgeDeadlockFix DrainMainThread and its TryEnter(chunksInSaveDir,20) are inside it");
-            probesWriter.WriteLine("# pooled_arrays_mb = bytes currently parked in the MemoryPools free lists, reachable from statics so no GC can reclaim them");
-            probesWriter.WriteLine("# pooled_arrays_hw_mb is the same figure the vanilla mem pools command prints, it counts emptied list slots too so it is a high-water mark");
-            probesWriter.WriteLine("# arr_*_mb split pooled_arrays_mb per element type; pool_* are MemoryPooledObject free-list sizes; inst_* are the static InstanceCount counters");
-            probesWriter.WriteLine("# MemoryPools free lists are only emptied by MemoryPools.Cleanup, which vanilla calls on player disconnect and 8s after the server empties");
-            probesWriter.WriteLine("# mono_heap_mb is the Boehm heap committed by mono, mono_used_mb the part in use; their difference is committed but free, which RSS still counts");
-            probesWriter.WriteLine("# native_res_mb and native_alloc_mb are Unity native memory; these five come from UnityEngine.Profiling.Profiler and read 0 if the player build has the profiler compiled out");
-            probesWriter.WriteLine("# nat_* come from the native object census, which runs on the main thread every NativeProbe.IntervalSec, not every sample, so nat_age_s says how stale they are");
-            probesWriter.WriteLine("# nat_*_n are live UnityEngine.Object counts from Resources.FindObjectsOfTypeAll, nat_*_mb their native size from Profiler.GetRuntimeMemorySizeLong");
-            probesWriter.WriteLine("# these objects are released only by Object.Destroy, AssetBundle.Unload or Resources.UnloadUnusedAssets, and a dedicated server never calls the last one");
-            probesWriter.WriteLine("# nat_bundles = AssetBundleManager.dictAssetBundleRefs count; the manager has no per-asset cache, every Get calls AssetBundle.LoadAsset and the asset stays resident");
+            W("summary").WriteLine(DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv) + " env: " + StateReader.Environment());
+
+            WriteProbesHeader();
+            WriteThreadsHeader();
+            WritePoolsHeader();
+            WriteNativeHeader();
+            WriteOtherHeaders();
+
+            FlushNow();
+            for (int i = 0; i < files.Length; i++)
+            {
+                Log.Out("[ProfLog] " + files[i].Key.PadRight(10) + " -> " + files[i].Path);
+            }
+            Log.Out("[ProfLog] native census " + NativeProbe.Describe() + ", missing: " + NativeProbe.MissingTypes());
+        }
+
+        private static void WriteProbesHeader()
+        {
+            StreamWriter w = W("probes");
+            w.WriteLine("# ProfLog probes");
+            w.WriteLine("# " + StateReader.Environment());
+            w.WriteLine("# columns <name>_n = calls in interval, <name>_ms = total wall ms inside that call site in interval");
+            w.WriteLine("# main-thread probes nest: GmUpdate > UpdateTick > WorldTick|TickEntities|CopyChunks|SendChunks|GroundAlign");
+            w.WriteLine("# TickEntities > TickEntity = full per-entity cost incl. subclass overrides, this is the reliable per-entity total");
+            w.WriteLine("# zombies are EntityZombie:EntityHuman:EntityEnemy:EntityAlive, so HumanUpdateLive is the outer live tick and OnUpdateLive is only its base part");
+            w.WriteLine("# PlayerUpdateLive is the same boundary for players; OnUpdateLive_n counts every EntityAlive incl. those two");
+            w.WriteLine("# UpdateTasks > MoveHelper|PathCalc; UpdateTasks and CanBeSeen both reach VoxelRaycast");
+            w.WriteLine("# UpdateTasks is patched on EntityAlive only; EntityDrone EntityVehicle EntityVulture EntityBandit EntityEnemyAnimal override it and are not counted there");
+            w.WriteLine("# WorldTick > BlockTicker|ChunkTeTick|AiDirector|SleeperTick; SendChunks > NetChunkSetup");
+            w.WriteLine("# ConnUpdate is ConnectionManager.Update, a separate MonoBehaviour outside GameManager.Update; ConnUpdate > ProcessPkgs|ConnFlush");
+            w.WriteLine("# ProgressionUpdate is Progression.Update, called from EntityAlive.Update every frame, i.e. outside GameManager.Update");
+            w.WriteLine("# worker-thread probes (not on main): CullExpired UpdateProtection DoSaveChunks LightChunk RegenChunk GenChunk TakeSnapshot RemoveChunks; PoolsCleanup runs on whichever thread calls MemoryPools.Cleanup");
+            w.WriteLine("# DoSaveChunks > CullExpired > UpdateProtection|RemoveChunks; RemoveChunks also counted as ChunksRemoved");
+            w.WriteLine("# frame_ms_mean = GmUpdate_ms / GmUpdate_n; server frame cap is 20 fps = 50 ms");
+            w.WriteLine("# heap_mb rss_mb gc0 gc1 gc2 are absolute at sample time, not deltas");
+            w.WriteLine("# CullExpired decomposition: CullExpired_ms = CullLockWait + UpdateProtection + GroupTimestamps + scan + RemoveChunks");
+            w.WriteLine("# CullLockWait_ms is a separate prefix that times acquiring lock(chunksInSaveDir) just before the real method does");
+            w.WriteLine("# CullKeys CullResetReq CullProtLevels are SUMS over CullExpired calls in the interval, divide by CullLockWait_n for the mean");
+            w.WriteLine("# CullGroupDirty CullProtDirty count how many CullExpired calls found the respective dirty flag set");
+            w.WriteLine("# IsChunkInSave and GetChunkSyncRfm are the victims of that lock, they can run on any thread including main");
+            w.WriteLine("# FrameWall_ms/_n = true wall time between consecutive GameManager.Update entries, gaps over 2s are dropped");
+            w.WriteLine("# UpdateOuter wraps GameManager.Update with prefix Priority.First and postfix Priority.Last, so every other mod patch on Update is inside it");
+            w.WriteLine("# UpdateOuter_ms - GmUpdate_ms = cost of all foreign postfixes on GameManager.Update, PluginManager publishes GameUpdateEvent there");
+            w.WriteLine("# MultiBlockMain is MultiBlockManager.MainThreadUpdate called from World.OnUpdateTick, also outermost, so MaxChunkAgeDeadlockFix DrainMainThread and its TryEnter(chunksInSaveDir,20) are inside it");
+            w.WriteLine("# pooled_arrays_mb = bytes currently parked in the MemoryPools free lists, reachable from statics so no GC can reclaim them");
+            w.WriteLine("# pooled_arrays_hw_mb is the same figure the vanilla mem pools command prints, it counts emptied list slots too so it is a high-water mark");
+            w.WriteLine("# arr_*_mb split pooled_arrays_mb per element type; pool_* are MemoryPooledObject free-list sizes; inst_* are the static InstanceCount counters");
+            w.WriteLine("# mono_heap_mb is the Boehm heap committed by mono, mono_used_mb the part in use; their difference is committed but free, which RSS still counts");
+            w.WriteLine("# native_res_mb and native_alloc_mb are Unity native memory from UnityEngine.Profiling.Profiler");
+            w.WriteLine("# nat_* come from the native object census, which now runs one Unity type per frame on the main thread every NativeProbe.IntervalSec; nat_census_ms is the sum over its steps, nat_step_max_ms the single worst frame it cost");
+            w.WriteLine("# Transform is no longer censused: every GameObject has exactly one Transform, so nat_go_n is that count too");
+            w.WriteLine("# main_cpu_ms = CPU of the main thread over the interval from /proc/self/task/<pid>/stat");
+            w.WriteLine("# fw_* = frame time distribution over the interval, measured between PlayerLoop starts (or GameManager.Update entries if the PlayerLoop markers are not installed), gaps over 2s included; fw_ge<N> = frames that took at least N ms");
+            w.WriteLine("# spikes = frames recorded into the spikes TSV (frame_ms >= spike threshold), spikes_dropped = over the per-interval cap");
+            w.WriteLine("# gc_frames = frames in which Boehm gc_no advanced; gc_frame_max_ms and gc_frame_sum_ms are the full wall time of those frames");
+            w.WriteLine("# bdw_* come from the Boehm collector via P/Invoke: bdw_gc_n collections, bdw_gc_ms GC_get_full_gc_total_time delta (may not include incremental steps), bdw_alloc_mb bytes allocated by all threads");
+            w.WriteLine("# bdw_heap_mb heap minus unmapped, bdw_free_mb free in heap, bdw_since_gc_mb allocated since the last collection, bdw_reclaimed_mb freed by collections in the interval, bdw_os_mb obtained from the OS (-1 if this bdwgc does not report it)");
+            w.WriteLine("# rss_anon_mb rss_file_mb rss_shmem_mb swap_mb rss_hwm_mb threads come from /proc/self/status; malloc_* from glibc mallinfo2, refreshed every MemProbe.MallinfoEverySec, malloc_age_s says how stale");
+            w.WriteLine("# fixed_steps = FixedUpdate phase runs in the interval, physics cost multiplies by this");
+            w.WriteLine("# ph_<phase>_ms / ph_<phase>_cpu_ms = wall and main-thread CPU spent in each PlayerLoop phase, ph_OutsideLoop = between the end of PostLateUpdate and the next Initialization; per-subsystem detail is in the phases TSV");
+            w.WriteLine("# ent_<family>_ms = Unity callbacks of entities (Entity/AvatarController/EModelBase Update FixedUpdate LateUpdate, outermost override only) and World.TickEntity; per-class detail is in the behaviours TSV");
+            w.WriteLine("# <probe>_alloc_kb = bytes allocated while that main-thread probe ran, read from GC_get_total_bytes; other threads allocate at the same time, so this is an approximation that is good on average");
 
             sb.Length = 0;
             sb.Append("ts\tuptime_s\tinterval_s\tframes\tframe_ms_mean");
@@ -210,48 +338,147 @@ namespace ProfLog
             {
                 sb.Append('\t').Append(Counters.ExtraNames[i]);
             }
-            sb.Append("\tplayers\tzombies\tentities\tchunks\tcgo\tobservers\tpath_q\tpath_done\tsave_dir_chunks\tsave_backlog\tgen_queue\ttarget_fps\theap_mb\trss_mb\tgc0\tgc1\tgc2\tday\thour\tgroups\tgrouped_chunks\treset_req\tprot_levels\tpooled_arrays_mb\tpooled_arrays_hw_mb\tcbl_cache_mb\tarr_v2_mb\tarr_v3_mb\tarr_v4_mb\tarr_col_mb\tarr_int_mb\tarr_u16_mb\tarr_f32_mb\tarr_byte_mb\tpool_objs\tpool_chunks\tpool_cbl\tpool_cbc\tpool_cgl\tpool_vml\tpool_ms\tinst_chunk\tinst_cbl\tinst_cbc\tinst_vml\tmono_heap_mb\tmono_used_mb\tnative_res_mb\tnative_alloc_mb\tnative_unused_mb\tnat_age_s\tnat_census_ms\tnat_bundles\tnat_total_n\tnat_total_mb\tnat_mesh_n\tnat_mesh_mb\tnat_tex_n\tnat_tex_mb\tnat_mat_n\tnat_mat_mb\tnat_shader_n\tnat_go_n\tnat_tr_n\tnat_animclip_n\tnat_animclip_mb");
-            probesWriter.WriteLine(sb.ToString());
-            probesWriter.Flush();
+            sb.Append("\tplayers\tzombies\tentities\tchunks\tcgo\tobservers\tpath_q\tpath_done\tsave_dir_chunks\tsave_backlog\tgen_queue\ttarget_fps\theap_mb\trss_mb\tgc0\tgc1\tgc2\tday\thour\tgroups\tgrouped_chunks\treset_req\tprot_levels\tpooled_arrays_mb\tpooled_arrays_hw_mb\tcbl_cache_mb\tarr_v2_mb\tarr_v3_mb\tarr_v4_mb\tarr_col_mb\tarr_int_mb\tarr_u16_mb\tarr_f32_mb\tarr_byte_mb\tpool_objs\tpool_chunks\tpool_cbl\tpool_cbc\tpool_cgl\tpool_vml\tpool_ms\tinst_chunk\tinst_cbl\tinst_cbc\tinst_vml\tmono_heap_mb\tmono_used_mb\tnative_res_mb\tnative_alloc_mb\tnative_unused_mb");
+            sb.Append("\tnat_age_s\tnat_census_ms\tnat_step_max_ms\tnat_bundles\tnat_total_n\tnat_total_mb\tnat_mesh_n\tnat_mesh_mb\tnat_tex_n\tnat_tex_mb\tnat_mat_n\tnat_mat_mb\tnat_shader_n\tnat_go_n\tnat_animclip_n\tnat_animclip_mb");
+            sb.Append("\tmain_cpu_ms");
+            sb.Append("\tfw_frames\tfw_max_ms\tfw_p50_ms\tfw_p95_ms\tfw_p99_ms\tfw_ge60\tfw_ge75\tfw_ge100\tfw_ge250\tfw_ge500\tfw_ge1000\tspikes\tspikes_dropped");
+            sb.Append("\tgc_frames\tgc_frame_max_ms\tgc_frame_sum_ms");
+            sb.Append("\tbdw_gc_n\tbdw_gc_ms\tbdw_alloc_mb\tbdw_heap_mb\tbdw_free_mb\tbdw_unmapped_mb\tbdw_since_gc_mb\tbdw_reclaimed_mb\tbdw_os_mb\tbdw_markers");
+            sb.Append("\trss_anon_mb\trss_file_mb\trss_shmem_mb\tswap_mb\trss_hwm_mb\tthreads\tmalloc_arena_mb\tmalloc_mmap_mb\tmalloc_inuse_mb\tmalloc_free_mb\tmalloc_age_s");
+            sb.Append("\tfixed_steps");
+            for (int i = 0; i < headerPhaseCount; i++)
+            {
+                sb.Append("\tph_").Append(Col(PhaseProbe.PhaseNames[i])).Append("_ms");
+                sb.Append("\tph_").Append(Col(PhaseProbe.PhaseNames[i])).Append("_cpu_ms");
+            }
+            sb.Append("\tph_OutsideLoop_ms\tph_OutsideLoop_cpu_ms");
+            for (int i = 0; i < BehaviourProbe.FamilyCount; i++)
+            {
+                sb.Append("\tent_").Append(Col(BehaviourProbe.FamilyNames[i])).Append("_ms");
+            }
+            for (int i = 0; i < allocCols.Length; i++)
+            {
+                sb.Append('\t').Append(Counters.Names[(int)allocCols[i]]).Append("_alloc_kb");
+            }
+            w.WriteLine(sb.ToString());
+        }
 
-            threadsWriter.WriteLine("# ProfLog threads, cpu_ms from /proc/self/task utime+stime, clk_tck assumed " + ClkTck);
-            threadsWriter.WriteLine("# cpu_pct is percent of ONE core over the interval");
-            threadsWriter.WriteLine("ts\tuptime_s\tinterval_s\ttid\tname\tcpu_ms\tcpu_pct");
-            threadsWriter.Flush();
+        private static void WriteThreadsHeader()
+        {
+            StreamWriter w = W("threads");
+            w.WriteLine("# ProfLog threads, cpu_ms from /proc/self/task utime+stime, clk_tck assumed " + ClkTck);
+            w.WriteLine("# cpu_pct is percent of ONE core over the interval");
+            w.WriteLine("ts\tuptime_s\tinterval_s\ttid\tname\tcpu_ms\tcpu_pct");
+        }
 
+        private static void WritePoolsHeader()
+        {
             PoolProbe.Init();
-            poolsWriter.WriteLine("# ProfLog MemoryPools free lists, one row per array pool per sample");
-            poolsWriter.WriteLine("# pool = element type of MemoryPooledArray<T>; elem_size = bytes per element");
-            poolsWriter.WriteLine("# c<N> = number of arrays of size class N parked in the free list right now");
-            poolsWriter.WriteLine("# bytes = sum over classes of c<N> * N * elem_size, this is what the pool actually retains");
-            poolsWriter.WriteLine("# hw_bytes = the figure the vanilla mem pools command reports, it counts emptied list slots so it is a high-water mark");
-            poolsWriter.WriteLine("# these arrays are reachable from static MemoryPools fields, no collection can reclaim them until MemoryPools.Cleanup runs");
+            StreamWriter w = W("pools");
+            w.WriteLine("# ProfLog MemoryPools free lists, one row per array pool per sample");
+            w.WriteLine("# pool = element type of MemoryPooledArray<T>; elem_size = bytes per element");
+            w.WriteLine("# c<N> = number of arrays of size class N parked in the free list right now");
+            w.WriteLine("# bytes = sum over classes of c<N> * N * elem_size, this is what the pool actually retains");
+            w.WriteLine("# hw_bytes = the figure the vanilla mem pools command reports, it counts emptied list slots so it is a high-water mark");
+            w.WriteLine("# these arrays are reachable from static MemoryPools fields, no collection can reclaim them until MemoryPools.Cleanup runs");
             sb.Length = 0;
             sb.Append("ts\tuptime_s\tpool\telem_size\tarrays\tbytes\thw_bytes");
             for (int i = 0; i < PoolProbe.ClassCount; i++)
             {
                 sb.Append("\tc").Append(PoolProbe.SizeClass(i));
             }
-            poolsWriter.WriteLine(sb.ToString());
-            poolsWriter.Flush();
+            w.WriteLine(sb.ToString());
+        }
 
+        private static void WriteNativeHeader()
+        {
             NativeProbe.Init();
-            nativeWriter.WriteLine("# ProfLog native object census, one row per Unity type per census");
-            nativeWriter.WriteLine("# a census walks Resources.FindObjectsOfTypeAll for each type and sizes each object with Profiler.GetRuntimeMemorySizeLong");
-            nativeWriter.WriteLine("# it runs on the main thread, not on the sampler thread, and only every NativeProbe.IntervalSec seconds because the walk is expensive");
-            nativeWriter.WriteLine("# count = live objects of that type; bytes = their native memory; sized=0 means the type had more objects than SizeCap so bytes were not summed");
-            nativeWriter.WriteLine("# d_count and d_bytes are deltas from the previous census, this is what identifies a leaking type");
-            nativeWriter.WriteLine("# scan_ms is the cost of that single type, census_ms the cost of the whole pass");
-            nativeWriter.WriteLine("# bundles = loaded AssetBundles; assets pulled from a bundle stay resident until the bundle is unloaded");
-            nativeWriter.WriteLine("ts\tuptime_s\tcensus\tcensus_ms\tbundles\ttype\tcount\tbytes\td_count\td_bytes\tsized\tscan_ms");
-            nativeWriter.Flush();
+            StreamWriter w = W("native");
+            w.WriteLine("# ProfLog native object census, one row per Unity type per census");
+            w.WriteLine("# asset types walk Resources.FindObjectsOfTypeAll and size each object with Profiler.GetRuntimeMemorySizeLong");
+            w.WriteLine("# component types (animator rigidbody charctrl *collider meshrenderer skinnedmesh particlesys audiosource light monobehaviour) walk Object.FindObjectsByType with inactive objects excluded and are not sized");
+            w.WriteLine("# the census runs on the main thread one type per frame every NativeProbe.IntervalSec seconds; census_ms is the sum over the types, scan_ms the cost of that single type and so of the frame it ran in");
+            w.WriteLine("# count = live objects of that type; bytes = their native memory; sized=0 means the type had more objects than SizeCap so bytes were not summed");
+            w.WriteLine("# d_count and d_bytes are deltas from the previous census, this is what identifies a leaking type");
+            w.WriteLine("# active = enabled and active in hierarchy (-1 for asset types); busy is type specific: animator cullingMode AlwaysAnimate, rigidbody awake and not kinematic, skinnedmesh updateWhenOffscreen, particlesys playing, audiosource playing, -1 otherwise");
+            w.WriteLine("# bundles = loaded AssetBundles; assets pulled from a bundle stay resident until the bundle is unloaded");
+            w.WriteLine("ts\tuptime_s\tcensus\tcensus_ms\tbundles\ttype\tcount\tbytes\td_count\td_bytes\tsized\tscan_ms\tactive\tbusy");
 
-            Log.Out("[ProfLog] probes  -> " + ProbesPath);
-            Log.Out("[ProfLog] threads -> " + ThreadsPath);
-            Log.Out("[ProfLog] summary -> " + SummaryPath);
-            Log.Out("[ProfLog] pools   -> " + PoolsPath);
-            Log.Out("[ProfLog] native  -> " + NativePath);
-            Log.Out("[ProfLog] native census " + NativeProbe.Describe() + ", missing: " + NativeProbe.MissingTypes());
+            StreamWriter n = W("names");
+            n.WriteLine("# ProfLog census grouped by name, written after each census");
+            n.WriteLine("# mesh and material are grouped by object name (an instantiated material ends in ' (Instance)'), scriptableobj and monobehaviour by concrete type");
+            n.WriteLine("# per type: the top NativeProbe.NameTop keys by count, then the top NativeProbe.NameGrowthTop other keys by growth; d_count is the change from the previous census");
+            n.WriteLine("ts\tuptime_s\tcensus\ttype\tkey\tcount\td_count");
+        }
+
+        private static void WriteOtherHeaders()
+        {
+            StreamWriter p = W("phases");
+            p.WriteLine("# ProfLog PlayerLoop subsystems, one row per subsystem per interval, " + PhaseProbe.State);
+            p.WriteLine("# a marker runs before every subsystem; wall_ms is the time from that marker to the next one, so it is the subsystem plus the marker overhead");
+            p.WriteLine("# cpu_ms is main-thread CPU over the same span from clock_gettime(CLOCK_THREAD_CPUTIME_ID); wall much larger than cpu means waiting: the frame limiter, job completion or a stopped world");
+            p.WriteLine("# alloc_kb = GC_get_total_bytes delta over the span, approximate because other threads allocate at the same time");
+            p.WriteLine("# Update.ScriptRunBehaviourUpdate contains every MonoBehaviour.Update incl. GameManager.Update (UpdateOuter) and ConnectionManager.Update (ConnUpdate)");
+            p.WriteLine("# OutsideLoop = from the last marker after PostLateUpdate to the first marker of the next frame");
+            p.WriteLine("ts\tuptime_s\tinterval_s\tsegment\tphase\tcalls\twall_ms\tcpu_ms\talloc_kb");
+
+            StreamWriter b = W("behaviours");
+            b.WriteLine("# ProfLog Unity callbacks by entity class and, with 'proflog scripts on', by MonoBehaviour type");
+            b.WriteLine("# group=entity: message is Entity|Avatar|EModel . Update|FixedUpdate|LateUpdate or World.TickEntity; key is the entity class bucket");
+            b.WriteLine("# only the outermost override is timed, base calls are folded into it, so rows of one message add up without double counting");
+            b.WriteLine("# Entity.* and Avatar.* and EModel.* run outside GameManager.Update, World.TickEntity runs inside it (TickEntities)");
+            b.WriteLine("# group=script: key is the declaring type of the outermost Update/FixedUpdate/LateUpdate, Entity/AvatarController/EModelBase subclasses and GameManager are excluded");
+            b.WriteLine("ts\tuptime_s\tinterval_s\tgroup\tkey\tmessage\tn\tms");
+
+            StreamWriter nt = W("net");
+            nt.WriteLine("# ProfLog network packages by type");
+            nt.WriteLine("# recv_parse = NetPackageManager.ParsePackage on the per-connection reader threads, bytes = payload read");
+            nt.WriteLine("# process = NetPackage.ProcessPackage on the main thread, called from ConnectionManager.ProcessPackages");
+            nt.WriteLine("# send_serialize = NetConnectionSimple.WriteToPackageStagingStream on the per-connection writer threads, bytes = payload written; a package broadcast to N players is serialized N times");
+            nt.WriteLine("# NetConnectionSteam serializes inline and is not covered");
+            nt.WriteLine("ts\tuptime_s\tinterval_s\tdir\ttype\tn\tbytes\tms");
+
+            StreamWriter bf = W("buffs");
+            bf.WriteLine("# ProfLog buff and MinEvent cost on the main thread");
+            bf.WriteLine("# kind=buff: BuffClass.FireEvent per buff and event type, top BuffProbe.TopRows by ms, the rest folded into '(other N)'");
+            bf.WriteLine("# kind=event: EntityAlive.FireEvent per event type, it includes progression, buffs and items");
+            bf.WriteLine("# both are inclusive: an event fired from inside another is counted in both");
+            bf.WriteLine("ts\tuptime_s\tinterval_s\tkind\tname\tevent\tn\tms");
+
+            StreamWriter sp = W("spikes");
+            sp.WriteLine("# ProfLog frames slower than the spike threshold (proflog spike <ms>), one row per frame, at most SpikeRecorder.MaxPerInterval per sampler interval");
+            sp.WriteLine("# frame boundaries as in fw_*; cpu_ms = main-thread CPU in that frame; gc_n gc_ms alloc_kb = Boehm deltas over that frame");
+            sp.WriteLine("# ph_* = wall ms per PlayerLoop phase in that frame, ent_* = entity callback families, <probe>_ms = main-thread probes in that frame (nested, do not sum)");
+            sp.WriteLine("# top_segments = the five PlayerLoop subsystems with the most wall time in that frame");
+            sb.Length = 0;
+            sb.Append("ts\tuptime_s\tframe_ms\tcpu_ms\tgc_n\tgc_ms\talloc_kb\tplayers\tzombies\tentities\tfixed_steps");
+            for (int i = 0; i < headerPhaseCount; i++)
+            {
+                sb.Append("\tph_").Append(Col(PhaseProbe.PhaseNames[i])).Append("_ms");
+            }
+            sb.Append("\tph_OutsideLoop_ms");
+            for (int i = 0; i < BehaviourProbe.FamilyCount; i++)
+            {
+                sb.Append("\tent_").Append(Col(BehaviourProbe.FamilyNames[i])).Append("_ms");
+            }
+            for (int i = 0; i < Counters.MainProbeCount; i++)
+            {
+                sb.Append('\t').Append(Counters.Names[i]).Append("_ms");
+            }
+            sb.Append("\ttop_segments");
+            sp.WriteLine(sb.ToString());
+
+            StreamWriter ev = W("events");
+            ev.WriteLine("# ProfLog event journal: player_spawn player_disconnect bloodmoon_start bloodmoon_end horde_start console pools_cleanup census scripts_probe phases_lost");
+            ev.WriteLine("# console: only the command name is kept, src = player|remote|server; ms = duration where it applies, -1 otherwise");
+            ev.WriteLine("ts\tuptime_s\tevent\tms\tdetail");
+
+            StreamWriter r = W("rss");
+            r.WriteLine("# ProfLog RSS breakdown from /proc/self/smaps every MemProbe.SmapsEverySec seconds (proflog rss now forces one)");
+            r.WriteLine("# name='*' rows are category totals; anon rows are grouped by mapping size, files by name (top MemProbe.TopFiles)");
+            r.WriteLine("# categories: anon brk stack anon_named special lib dll asset file deleted");
+            r.WriteLine("# reading smaps takes the process mmap lock for the duration of the read, scan_ms says how long that was");
+            r.WriteLine("ts\tuptime_s\tscan_ms\tcategory\tname\trss_kb\tanon_kb\tswap_kb\tmappings");
         }
 
         private static void Loop()
@@ -289,17 +516,37 @@ namespace ProfLog
 
                 try
                 {
-                    Counters.Snapshot(tickBuf, callBuf, extraBuf);
+                    Counters.Snapshot(tickBuf, callBuf, extraBuf, allocBuf);
                     WorldState st = StateReader.Read();
-                    WriteProbeRow(total.Elapsed.TotalSeconds, intervalSec, st);
-                    WriteThreadRows(total.Elapsed.TotalSeconds, intervalSec);
-                    WritePoolRows(total.Elapsed.TotalSeconds);
-                    WriteNativeRows(total.Elapsed.TotalSeconds);
-                    probesWriter.Flush();
-                    threadsWriter.Flush();
-                    summaryWriter.Flush();
-                    poolsWriter.Flush();
-                    nativeWriter.Flush();
+                    double up = total.Elapsed.TotalSeconds;
+                    LastIntervalSec = intervalSec;
+                    LastFramesCount = callBuf[(int)Pr.GmUpdate];
+                    LastFrames = FrameClock.Snapshot();
+                    LastGc = GcProbe.ReadInterval();
+                    LastStatus = MemProbe.ReadStatus();
+                    LastMalloc = MemProbe.ReadMalloc();
+                    LastPhases = PhaseProbe.Installed ? PhaseProbe.Snapshot() : null;
+                    LastBehaviours = BehaviourProbe.Snapshot();
+                    LastNet = NetProbe.Snapshot();
+                    LastBuffs = BuffProbe.Snapshot();
+
+                    string ts = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv);
+                    WriteThreadRows(ts, up, intervalSec);
+                    WriteProbeRow(ts, up, intervalSec, st);
+                    WritePoolRows(ts, up);
+                    WriteNativeRows(ts, up);
+                    WritePhaseRows(ts, up, intervalSec);
+                    WriteBehaviourRows(ts, up, intervalSec);
+                    WriteNetRows(ts, up, intervalSec);
+                    WriteBuffRows(ts, up, intervalSec);
+                    SpikeRecorder.Drain(s => WriteSpike(s, total.Elapsed.TotalSeconds));
+                    EventLog.Drain(e => WriteEvent(e, total.Elapsed.TotalSeconds));
+                    if (MemProbe.SmapsDue())
+                    {
+                        LastRss = MemProbe.ScanSmaps();
+                        WriteRssRows(ts, up);
+                    }
+                    FlushNow();
                     Rows++;
 
                     if (Rows == 1L)
@@ -322,22 +569,20 @@ namespace ProfLog
 
             Running = false;
             FlushNow();
-            try
+            for (int i = 0; i < files.Length; i++)
             {
-                probesWriter.Dispose();
-                threadsWriter.Dispose();
-                summaryWriter.Dispose();
-                poolsWriter.Dispose();
-                nativeWriter.Dispose();
+                try
+                {
+                    if (files[i].W != null)
+                    {
+                        files[i].W.Dispose();
+                    }
+                }
+                catch
+                {
+                }
+                files[i].W = null;
             }
-            catch
-            {
-            }
-            probesWriter = null;
-            threadsWriter = null;
-            summaryWriter = null;
-            poolsWriter = null;
-            nativeWriter = null;
             worker = null;
         }
 
@@ -346,10 +591,41 @@ namespace ProfLog
             return tickBuf[i] * Counters.TicksToMs;
         }
 
-        private static void WriteProbeRow(double uptime, double intervalSec, WorldState st)
+        private static string TicksTime(long ticks)
+        {
+            double ago = (Stopwatch.GetTimestamp() - ticks) / (double)Stopwatch.Frequency;
+            return DateTime.Now.AddSeconds(-ago).ToString("yyyy-MM-ddTHH:mm:ss.fff", Inv);
+        }
+
+        private static double UptimeAt(long ticks, double upNow)
+        {
+            return upNow - (Stopwatch.GetTimestamp() - ticks) / (double)Stopwatch.Frequency;
+        }
+
+        private static void AppendMb(long bytes)
+        {
+            sb.Append('\t').Append((bytes / 1048576.0).ToString("F1", Inv));
+        }
+
+        private static void AppendMbOrNeg(long bytes)
+        {
+            if (bytes < 0L)
+            {
+                sb.Append("\t-1");
+                return;
+            }
+            AppendMb(bytes);
+        }
+
+        private static void AppendF(double v, string fmt)
+        {
+            sb.Append('\t').Append(v.ToString(fmt, Inv));
+        }
+
+        private static void WriteProbeRow(string ts, double uptime, double intervalSec, WorldState st)
         {
             sb.Length = 0;
-            sb.Append(DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv));
+            sb.Append(ts);
             sb.Append('\t').Append(uptime.ToString("F1", Inv));
             sb.Append('\t').Append(intervalSec.ToString("F2", Inv));
 
@@ -424,9 +700,11 @@ namespace ProfLog
             int natBundles;
             double natCensusMs;
             double natAge;
-            NativeProbe.Snapshot(out natCount, out natBytes, out natBundles, out natCensusMs, out natAge);
+            double natStepMax;
+            NativeProbe.Snapshot(out natCount, out natBytes, out natBundles, out natCensusMs, out natAge, out natStepMax);
             sb.Append('\t').Append((natAge < 0.0 ? -1.0 : natAge).ToString("F0", Inv));
             sb.Append('\t').Append(natCensusMs.ToString("F0", Inv));
+            sb.Append('\t').Append(natStepMax.ToString("F0", Inv));
             sb.Append('\t').Append(natBundles);
             sb.Append('\t').Append(natCount);
             AppendMb(natBytes);
@@ -438,16 +716,99 @@ namespace ProfLog
             AppendMb(NativeProbe.BytesOf(NativeProbe.IdxMaterial));
             sb.Append('\t').Append(NativeProbe.CountOf(NativeProbe.IdxShader));
             sb.Append('\t').Append(NativeProbe.CountOf(NativeProbe.IdxGameObject));
-            sb.Append('\t').Append(NativeProbe.CountOf(NativeProbe.IdxTransform));
             sb.Append('\t').Append(NativeProbe.CountOf(NativeProbe.IdxAnimClip));
             AppendMb(NativeProbe.BytesOf(NativeProbe.IdxAnimClip));
 
-            probesWriter.WriteLine(sb.ToString());
+            AppendF(mainCpuMs, "F1");
+
+            FrameStats fs = LastFrames;
+            sb.Append('\t').Append(fs.Frames);
+            AppendF(fs.MaxMs, "F1");
+            AppendF(fs.P50, "F0");
+            AppendF(fs.P95, "F0");
+            AppendF(fs.P99, "F0");
+            sb.Append('\t').Append(fs.Gt60);
+            sb.Append('\t').Append(fs.Gt75);
+            sb.Append('\t').Append(fs.Gt100);
+            sb.Append('\t').Append(fs.Gt250);
+            sb.Append('\t').Append(fs.Gt500);
+            sb.Append('\t').Append(fs.Gt1000);
+            sb.Append('\t').Append(fs.Spikes);
+            sb.Append('\t').Append(fs.SpikesDropped);
+            sb.Append('\t').Append(fs.GcFrames);
+            AppendF(fs.GcMaxMs, "F1");
+            AppendF(fs.GcSumMs, "F1");
+
+            GcInterval g = LastGc;
+            if (g.Ok)
+            {
+                sb.Append('\t').Append(g.Collections);
+                sb.Append('\t').Append(g.GcMs);
+                AppendMb(g.AllocBytes);
+                AppendMb(g.HeapBytes);
+                AppendMb(g.FreeBytes);
+                AppendMb(g.UnmappedBytes);
+                AppendMb(g.SinceGcBytes);
+                AppendMbOrNeg(g.ReclaimedBytes);
+                AppendMbOrNeg(g.OsBytes);
+                sb.Append('\t').Append(g.Markers);
+            }
+            else
+            {
+                sb.Append("\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1");
+            }
+
+            ProcStatus ps = LastStatus;
+            AppendF(ps.AnonKb / 1024.0, "F1");
+            AppendF(ps.FileKb / 1024.0, "F1");
+            AppendF(ps.ShmemKb / 1024.0, "F1");
+            AppendF(ps.SwapKb / 1024.0, "F1");
+            AppendF(ps.HwmKb / 1024.0, "F1");
+            sb.Append('\t').Append(ps.Threads);
+            MallocState m = LastMalloc;
+            if (m.Ok)
+            {
+                AppendMb(m.ArenaBytes);
+                AppendMb(m.MmapBytes);
+                AppendMb(m.InUseBytes);
+                AppendMb(m.FreeBytes);
+                AppendF(m.AgeSec, "F0");
+            }
+            else
+            {
+                sb.Append("\t-1\t-1\t-1\t-1\t-1");
+            }
+
+            PhaseInterval ph = LastPhases;
+            sb.Append('\t').Append((ph != null) ? ph.FixedSteps : -1L);
+            long[] pw = PhaseProbe.PhaseTotals((ph != null) ? ph.Wall : null);
+            long[] pc = PhaseProbe.PhaseTotals((ph != null) ? ph.Cpu : null);
+            for (int i = 0; i <= headerPhaseCount; i++)
+            {
+                double w = (i < pw.Length) ? pw[i] * Counters.TicksToMs : 0.0;
+                double c = (i < pc.Length) ? pc[i] / 1000000.0 : 0.0;
+                AppendF(w, "F1");
+                AppendF(c, "F1");
+            }
+
+            long[] fam = BehaviourProbe.FamilyTotals(LastBehaviours);
+            for (int i = 0; i < BehaviourProbe.FamilyCount; i++)
+            {
+                AppendF(fam[i] * Counters.TicksToMs, "F1");
+            }
+
+            for (int i = 0; i < allocCols.Length; i++)
+            {
+                AppendF(allocBuf[(int)allocCols[i]] / 1024.0, "F0");
+            }
+
+            W("probes").WriteLine(sb.ToString());
         }
 
-        private static void WriteNativeRows(double uptime)
+        private static void WriteNativeRows(string ts, double uptime)
         {
-            if (nativeWriter == null || !NativeProbe.Available)
+            StreamWriter w = W("native");
+            if (w == null || !NativeProbe.Available)
             {
                 return;
             }
@@ -458,7 +819,6 @@ namespace ProfLog
             }
             nativeSeen = seq;
 
-            string ts = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv);
             string up = uptime.ToString("F1", Inv);
             string cms = NativeProbe.LastCensusMs.ToString("F1", Inv);
             int bundles = NativeProbe.Bundles;
@@ -471,7 +831,9 @@ namespace ProfLog
                 long dBytes;
                 bool sized;
                 double scanMs;
-                if (!NativeProbe.CopyRow(i, out count, out bytes, out dCount, out dBytes, out sized, out scanMs))
+                long active;
+                long busy;
+                if (!NativeProbe.CopyRow(i, out count, out bytes, out dCount, out dBytes, out sized, out scanMs, out active, out busy))
                 {
                     continue;
                 }
@@ -488,13 +850,39 @@ namespace ProfLog
                 sb.Append('\t').Append(dBytes);
                 sb.Append('\t').Append(sized ? 1 : 0);
                 sb.Append('\t').Append(scanMs.ToString("F1", Inv));
-                nativeWriter.WriteLine(sb.ToString());
+                sb.Append('\t').Append(active);
+                sb.Append('\t').Append(busy);
+                w.WriteLine(sb.ToString());
+            }
+
+            StreamWriter n = W("names");
+            List<NameRow> rows = NativeProbe.NameRows();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                NameRow r = rows[i];
+                sb.Length = 0;
+                sb.Append(ts).Append('\t').Append(up).Append('\t').Append(seq);
+                sb.Append('\t').Append(r.Type);
+                sb.Append('\t').Append(Clean(r.Key));
+                sb.Append('\t').Append(r.Count);
+                sb.Append('\t').Append(r.Delta);
+                n.WriteLine(sb.ToString());
             }
         }
 
-        private static void WritePoolRows(double uptime)
+        private static string Clean(string s)
         {
-            if (!PoolDetail || poolsWriter == null)
+            if (s == null)
+            {
+                return "";
+            }
+            return s.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' ');
+        }
+
+        private static void WritePoolRows(string ts, double uptime)
+        {
+            StreamWriter w = W("pools");
+            if (!PoolDetail || w == null)
             {
                 return;
             }
@@ -508,7 +896,6 @@ namespace ProfLog
                 poolClassBuf = new int[classes];
             }
 
-            string ts = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv);
             string up = uptime.ToString("F1", Inv);
 
             for (int i = 0; i < PoolProbe.PoolCount; i++)
@@ -533,17 +920,214 @@ namespace ProfLog
                 {
                     sb.Append('\t').Append(poolClassBuf[k]);
                 }
-                poolsWriter.WriteLine(sb.ToString());
+                w.WriteLine(sb.ToString());
             }
         }
 
-        private static void AppendMb(long bytes)
+        private static void WritePhaseRows(string ts, double uptime, double intervalSec)
         {
-            sb.Append('\t').Append((bytes / 1048576.0).ToString("F1", Inv));
+            PhaseInterval ph = LastPhases;
+            StreamWriter w = W("phases");
+            if (ph == null || w == null)
+            {
+                return;
+            }
+            string up = uptime.ToString("F1", Inv);
+            string ivs = intervalSec.ToString("F2", Inv);
+            for (int i = 0; i < ph.Wall.Length && i < PhaseProbe.SegNames.Length; i++)
+            {
+                if (ph.Calls[i] == 0L && ph.Wall[i] == 0L)
+                {
+                    continue;
+                }
+                int p = PhaseProbe.SegPhase[i];
+                sb.Length = 0;
+                sb.Append(ts).Append('\t').Append(up).Append('\t').Append(ivs);
+                sb.Append('\t').Append(PhaseProbe.SegNames[i]);
+                sb.Append('\t').Append((p < PhaseProbe.PhaseNames.Length) ? PhaseProbe.PhaseNames[p] : "OutsideLoop");
+                sb.Append('\t').Append(ph.Calls[i]);
+                AppendF(ph.Wall[i] * Counters.TicksToMs, "F3");
+                AppendF(ph.Cpu[i] / 1000000.0, "F3");
+                AppendF(ph.Alloc[i] / 1024.0, "F1");
+                w.WriteLine(sb.ToString());
+            }
         }
 
-        private static void WriteThreadRows(double uptime, double intervalSec)
+        private static void WriteBehaviourRows(string ts, double uptime, double intervalSec)
         {
+            StreamWriter w = W("behaviours");
+            List<BehaviourRow> rows = LastBehaviours;
+            if (w == null || rows == null)
+            {
+                return;
+            }
+            string up = uptime.ToString("F1", Inv);
+            string ivs = intervalSec.ToString("F2", Inv);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                BehaviourRow r = rows[i];
+                sb.Length = 0;
+                sb.Append(ts).Append('\t').Append(up).Append('\t').Append(ivs);
+                sb.Append('\t').Append(r.Group).Append('\t').Append(r.Key).Append('\t').Append(r.Message);
+                sb.Append('\t').Append(r.N);
+                AppendF(r.Ticks * Counters.TicksToMs, "F3");
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void WriteNetRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("net");
+            List<NetRow> rows = LastNet;
+            if (w == null || rows == null)
+            {
+                return;
+            }
+            string up = uptime.ToString("F1", Inv);
+            string ivs = intervalSec.ToString("F2", Inv);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                NetRow r = rows[i];
+                sb.Length = 0;
+                sb.Append(ts).Append('\t').Append(up).Append('\t').Append(ivs);
+                sb.Append('\t').Append(r.Dir).Append('\t').Append(r.Type);
+                sb.Append('\t').Append(r.N).Append('\t').Append(r.Bytes);
+                AppendF(r.Ticks * Counters.TicksToMs, "F3");
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void WriteBuffRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("buffs");
+            List<BuffRow> rows = LastBuffs;
+            if (w == null || rows == null)
+            {
+                return;
+            }
+            string up = uptime.ToString("F1", Inv);
+            string ivs = intervalSec.ToString("F2", Inv);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                BuffRow r = rows[i];
+                sb.Length = 0;
+                sb.Append(ts).Append('\t').Append(up).Append('\t').Append(ivs);
+                sb.Append('\t').Append(r.Kind).Append('\t').Append(Clean(r.Name)).Append('\t').Append(r.Event);
+                sb.Append('\t').Append(r.N);
+                AppendF(r.Ticks * Counters.TicksToMs, "F3");
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static string TopSegments(long[] seg, int n)
+        {
+            if (seg == null || seg.Length == 0)
+            {
+                return "";
+            }
+            StringBuilder b = new StringBuilder(160);
+            bool[] used = new bool[seg.Length];
+            for (int k = 0; k < n; k++)
+            {
+                int best = -1;
+                for (int i = 0; i < seg.Length; i++)
+                {
+                    if (!used[i] && seg[i] > 0L && (best < 0 || seg[i] > seg[best]))
+                    {
+                        best = i;
+                    }
+                }
+                if (best < 0)
+                {
+                    break;
+                }
+                used[best] = true;
+                if (b.Length > 0)
+                {
+                    b.Append(';');
+                }
+                string nm = (best < PhaseProbe.SegNames.Length) ? PhaseProbe.SegNames[best] : "seg" + best;
+                b.Append(nm).Append('=').Append((seg[best] * Counters.TicksToMs).ToString("F1", Inv));
+            }
+            return b.ToString();
+        }
+
+        private static void WriteSpike(SpikeRec s, double upNow)
+        {
+            StreamWriter w = W("spikes");
+            if (w == null)
+            {
+                return;
+            }
+            sb.Length = 0;
+            sb.Append(TicksTime(s.Ticks));
+            AppendF(UptimeAt(s.Ticks, upNow), "F1");
+            AppendF(s.FrameMs, "F1");
+            AppendF(s.CpuMs, "F1");
+            sb.Append('\t').Append(s.GcN);
+            sb.Append('\t').Append(s.GcMs);
+            AppendF(s.AllocBytes / 1024.0, "F0");
+            sb.Append('\t').Append(s.Players);
+            sb.Append('\t').Append(s.Zombies);
+            sb.Append('\t').Append(s.Entities);
+            sb.Append('\t').Append(s.FixedSteps);
+            long[] pt = PhaseProbe.PhaseTotals(s.Seg);
+            for (int i = 0; i <= headerPhaseCount; i++)
+            {
+                AppendF((i < pt.Length) ? pt[i] * Counters.TicksToMs : 0.0, "F1");
+            }
+            for (int i = 0; i < BehaviourProbe.FamilyCount; i++)
+            {
+                AppendF((i < s.Fam.Length) ? s.Fam[i] * Counters.TicksToMs : 0.0, "F1");
+            }
+            for (int i = 0; i < Counters.MainProbeCount; i++)
+            {
+                AppendF((i < s.Probe.Length) ? s.Probe[i] * Counters.TicksToMs : 0.0, "F2");
+            }
+            sb.Append('\t').Append(TopSegments(s.Seg, 5));
+            w.WriteLine(sb.ToString());
+        }
+
+        private static void WriteEvent(EventRec e, double upNow)
+        {
+            StreamWriter w = W("events");
+            if (w == null)
+            {
+                return;
+            }
+            sb.Length = 0;
+            sb.Append(TicksTime(e.Ticks));
+            AppendF(UptimeAt(e.Ticks, upNow), "F1");
+            sb.Append('\t').Append(e.Name);
+            AppendF(e.Ms, "F1");
+            sb.Append('\t').Append(Clean(e.Detail));
+            w.WriteLine(sb.ToString());
+        }
+
+        private static void WriteRssRows(string ts, double uptime)
+        {
+            StreamWriter w = W("rss");
+            List<RssRow> rows = LastRss;
+            if (w == null || rows == null)
+            {
+                return;
+            }
+            string up = uptime.ToString("F1", Inv);
+            string sms = MemProbe.LastSmapsMs.ToString("F0", Inv);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                RssRow r = rows[i];
+                sb.Length = 0;
+                sb.Append(ts).Append('\t').Append(up).Append('\t').Append(sms);
+                sb.Append('\t').Append(r.Category).Append('\t').Append(Clean(r.Name));
+                sb.Append('\t').Append(r.RssKb).Append('\t').Append(r.AnonKb).Append('\t').Append(r.SwapKb).Append('\t').Append(r.Mappings);
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void WriteThreadRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("threads");
             string[] dirs;
             try
             {
@@ -554,7 +1138,6 @@ namespace ProfLog
                 return;
             }
 
-            string ts = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv);
             string up = uptime.ToString("F1", Inv);
             string ivs = intervalSec.ToString("F2", Inv);
 
@@ -604,7 +1187,7 @@ namespace ProfLog
                 sb.Append('\t').Append(tid).Append('\t').Append(name);
                 sb.Append('\t').Append(cpuMs.ToString("F1", Inv));
                 sb.Append('\t').Append(pct.ToString("F2", Inv));
-                threadsWriter.WriteLine(sb.ToString());
+                w.WriteLine(sb.ToString());
             }
         }
 
@@ -666,15 +1249,223 @@ namespace ProfLog
             Say("main ms/frame: " + TopString(0, Counters.MainProbeCount, frames));
             Say("worker ms/s:   " + TopString(Counters.MainProbeCount, (int)Pr.MAX, intervalSec));
             SayFrame(intervalSec);
+            Say(FramesLine());
+            Say(PhasesLine(8));
+            Say(GcLine());
+            Say(EntitiesLine());
+            Say(NetLine(6));
+            Say(BuffsLine(6));
             SayCull(intervalSec, st);
             Say(PoolProbe.SummaryLine(st.Pools));
             Say(PoolProbe.TopClassesLine(6));
             Say(NativeProbe.SummaryLine());
             Say(NativeProbe.TopLine());
+            Say(NativeProbe.GrowthLine());
             Say(NativeProbe.BundleLine());
-            Say(string.Format(Inv, "mem: heap={0}MB monoHeap={1}MB monoUsed={2}MB nativeRes={3}MB nativeAlloc={4}MB nativeUnused={5}MB rss={6}MB",
+            Say(MemLine(st));
+        }
+
+        public static string MemLine(WorldState st)
+        {
+            ProcStatus ps = LastStatus;
+            MallocState m = LastMalloc;
+            return string.Format(Inv, "mem: heap={0}MB monoHeap={1}MB monoUsed={2}MB nativeRes={3}MB nativeAlloc={4}MB nativeUnused={5}MB rss={6}MB anon={7:F0}MB file={8:F0}MB swap={9:F0}MB threads={10} malloc arena={11:F0}MB mmap={12:F0}MB inuse={13:F0}MB free={14:F0}MB",
                 st.HeapBytes / 1048576L, st.MonoHeapBytes / 1048576L, st.MonoUsedBytes / 1048576L,
-                st.NativeReservedBytes / 1048576L, st.NativeAllocBytes / 1048576L, st.NativeUnusedBytes / 1048576L, st.RssBytes / 1048576L));
+                st.NativeReservedBytes / 1048576L, st.NativeAllocBytes / 1048576L, st.NativeUnusedBytes / 1048576L, st.RssBytes / 1048576L,
+                ps.AnonKb / 1024.0, ps.FileKb / 1024.0, ps.SwapKb / 1024.0, ps.Threads,
+                m.Ok ? m.ArenaBytes / 1048576.0 : -1.0, m.Ok ? m.MmapBytes / 1048576.0 : -1.0,
+                m.Ok ? m.InUseBytes / 1048576.0 : -1.0, m.Ok ? m.FreeBytes / 1048576.0 : -1.0);
+        }
+
+        public static string FramesLine()
+        {
+            FrameStats f = LastFrames;
+            return string.Format(Inv, "frames: n={0} p50={1:F0}ms p95={2:F0}ms p99={3:F0}ms max={4:F1}ms >=60:{5} >=100:{6} >=250:{7} >=1000:{8} spikes={9}(+{10} dropped) gcFrames={11} gcFrameMax={12:F1}ms",
+                f.Frames, f.P50, f.P95, f.P99, f.MaxMs, f.Gt60, f.Gt100, f.Gt250, f.Gt1000, f.Spikes, f.SpikesDropped, f.GcFrames, f.GcMaxMs);
+        }
+
+        public static string GcLine()
+        {
+            GcInterval g = LastGc;
+            if (!g.Ok)
+            {
+                return "gc: " + GcProbe.State;
+            }
+            double iv = (LastIntervalSec > 0.0) ? LastIntervalSec : 1.0;
+            return string.Format(Inv, "gc: n={0} fullGcMs={1} alloc={2:F2}MB/s heap={3:F0}MB free={4:F0}MB unmapped={5:F0}MB sinceGc={6:F0}MB reclaimed={7:F0}MB markers={8}",
+                g.Collections, g.GcMs, g.AllocBytes / 1048576.0 / iv, g.HeapBytes / 1048576.0, g.FreeBytes / 1048576.0,
+                g.UnmappedBytes / 1048576.0, g.SinceGcBytes / 1048576.0, g.ReclaimedBytes / 1048576.0, g.Markers);
+        }
+
+        public static string PhasesLine(int top)
+        {
+            PhaseInterval ph = LastPhases;
+            if (ph == null)
+            {
+                return "phases: " + PhaseProbe.State;
+            }
+            long frames = Math.Max(1L, LastFramesCount);
+            int n = ph.Wall.Length;
+            bool[] used = new bool[n];
+            StringBuilder b = new StringBuilder(512);
+            b.Append("phases ms/frame wall(cpu):");
+            for (int k = 0; k < top; k++)
+            {
+                int best = -1;
+                for (int i = 0; i < n; i++)
+                {
+                    if (!used[i] && ph.Wall[i] > 0L && (best < 0 || ph.Wall[i] > ph.Wall[best]))
+                    {
+                        best = i;
+                    }
+                }
+                if (best < 0)
+                {
+                    break;
+                }
+                used[best] = true;
+                b.Append("  ").Append(PhaseProbe.SegNames[best]).Append('=');
+                b.Append((ph.Wall[best] * Counters.TicksToMs / frames).ToString("F2", Inv));
+                b.Append('(').Append((ph.Cpu[best] / 1000000.0 / frames).ToString("F2", Inv)).Append(')');
+            }
+            b.Append("  fixedSteps/frame=").Append((ph.FixedSteps / (double)frames).ToString("F2", Inv));
+            return b.ToString();
+        }
+
+        public static string EntitiesLine()
+        {
+            List<BehaviourRow> rows = LastBehaviours;
+            long frames = Math.Max(1L, LastFramesCount);
+            if (rows == null || rows.Count == 0)
+            {
+                return "entities: none";
+            }
+            long[] fam = BehaviourProbe.FamilyTotals(rows);
+            StringBuilder b = new StringBuilder(512);
+            b.Append("entities ms/frame:");
+            for (int i = 0; i < fam.Length; i++)
+            {
+                if (fam[i] <= 0L)
+                {
+                    continue;
+                }
+                b.Append(' ').Append(BehaviourProbe.FamilyNames[i]).Append('=');
+                b.Append((fam[i] * Counters.TicksToMs / frames).ToString("F2", Inv));
+            }
+            Dictionary<string, long> byClass = new Dictionary<string, long>();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].Group != "entity")
+                {
+                    continue;
+                }
+                long v;
+                byClass.TryGetValue(rows[i].Key, out v);
+                byClass[rows[i].Key] = v + rows[i].Ticks;
+            }
+            List<KeyValuePair<string, long>> cls = new List<KeyValuePair<string, long>>(byClass);
+            cls.Sort((x, y) => y.Value.CompareTo(x.Value));
+            b.Append(" | by class:");
+            for (int i = 0; i < cls.Count && i < 6; i++)
+            {
+                b.Append(' ').Append(cls[i].Key).Append('=').Append((cls[i].Value * Counters.TicksToMs / frames).ToString("F2", Inv));
+            }
+            List<BehaviourRow> scripts = new List<BehaviourRow>();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].Group == "script")
+                {
+                    scripts.Add(rows[i]);
+                }
+            }
+            if (scripts.Count > 0)
+            {
+                scripts.Sort((x, y) => y.Ticks.CompareTo(x.Ticks));
+                b.Append(" | scripts:");
+                for (int i = 0; i < scripts.Count && i < 6; i++)
+                {
+                    b.Append(' ').Append(scripts[i].Key).Append('.').Append(scripts[i].Message).Append('=');
+                    b.Append((scripts[i].Ticks * Counters.TicksToMs / frames).ToString("F2", Inv));
+                }
+            }
+            return b.ToString();
+        }
+
+        public static string NetLine(int top)
+        {
+            List<NetRow> rows = LastNet;
+            if (rows == null || rows.Count == 0)
+            {
+                return "net: none";
+            }
+            double iv = (LastIntervalSec > 0.0) ? LastIntervalSec : 1.0;
+            StringBuilder b = new StringBuilder(512);
+            b.Append("net ms/s:");
+            string[] dirs = { "process", "recv_parse", "send_serialize" };
+            for (int d = 0; d < dirs.Length; d++)
+            {
+                List<NetRow> sel = new List<NetRow>();
+                long totT = 0L;
+                long totB = 0L;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    if (rows[i].Dir == dirs[d])
+                    {
+                        sel.Add(rows[i]);
+                        totT += rows[i].Ticks;
+                        totB += rows[i].Bytes;
+                    }
+                }
+                sel.Sort((x, y) => y.Ticks.CompareTo(x.Ticks));
+                b.Append(" | ").Append(dirs[d]).Append(" total=").Append((totT * Counters.TicksToMs / iv).ToString("F1", Inv));
+                if (totB > 0L)
+                {
+                    b.Append(" ").Append((totB / 1024.0 / iv).ToString("F0", Inv)).Append("KB/s");
+                }
+                for (int i = 0; i < sel.Count && i < top; i++)
+                {
+                    b.Append(' ').Append(sel[i].Type).Append('=').Append((sel[i].Ticks * Counters.TicksToMs / iv).ToString("F2", Inv));
+                }
+            }
+            return b.ToString();
+        }
+
+        public static string BuffsLine(int top)
+        {
+            List<BuffRow> rows = LastBuffs;
+            if (rows == null || rows.Count == 0)
+            {
+                return "buffs: none";
+            }
+            long frames = Math.Max(1L, LastFramesCount);
+            StringBuilder b = new StringBuilder(512);
+            b.Append("buffs ms/frame:");
+            int shown = 0;
+            for (int i = 0; i < rows.Count && shown < top; i++)
+            {
+                if (rows[i].Kind != "buff")
+                {
+                    continue;
+                }
+                b.Append(' ').Append(rows[i].Name).Append('/').Append(rows[i].Event).Append('=');
+                b.Append((rows[i].Ticks * Counters.TicksToMs / frames).ToString("F3", Inv));
+                shown++;
+            }
+            List<BuffRow> ev = new List<BuffRow>();
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i].Kind == "event")
+                {
+                    ev.Add(rows[i]);
+                }
+            }
+            ev.Sort((x, y) => y.Ticks.CompareTo(x.Ticks));
+            b.Append(" | events:");
+            for (int i = 0; i < ev.Count && i < top; i++)
+            {
+                b.Append(' ').Append(ev[i].Event).Append('=').Append((ev[i].Ticks * Counters.TicksToMs / frames).ToString("F3", Inv));
+            }
+            return b.ToString();
         }
 
         private static void SayFrame(double intervalSec)
@@ -770,6 +1561,10 @@ namespace ProfLog
                 o.Append(Counters.Names[k]).Append('=');
                 o.Append((Ms(k) / div).ToString("F3", Inv)).Append("ms");
                 o.Append('/').Append((callBuf[k] / div).ToString("F1", Inv)).Append('n');
+                if (allocBuf[k] > 0L)
+                {
+                    o.Append('/').Append((allocBuf[k] / 1024.0 / div).ToString("F0", Inv)).Append("KB");
+                }
                 shown++;
             }
             if (shown == 0)
@@ -789,6 +1584,15 @@ namespace ProfLog
             o.Append(" rows=").Append(Rows);
             o.Append(" patched=").Append(PatchTable.Applied.Count);
             o.Append(" failed=").Append(PatchTable.Failed.Count);
+            o.Append(" | phases=").Append(PhaseProbe.State).Append(PhaseProbe.Enabled ? "" : " (paused)");
+            o.Append(" frameClock=").Append(FrameClock.Faulted ? "FAULTED(" + FrameClock.FaultReason + ")" : (FrameClock.DrivenByPhases ? "playerloop" : "gamemanager"));
+            o.Append(" spike>=").Append(SpikeRecorder.ThresholdMs).Append("ms");
+            o.Append(" | gc=").Append(GcProbe.State);
+            o.Append(" | entity=").Append(BehaviourProbe.EntityPatched).Append(BehaviourProbe.Enabled ? "" : " (off)");
+            o.Append(" scripts=").Append(BehaviourProbe.ScriptsState);
+            o.Append(" | net=").Append(NetProbe.Enabled ? "on" : "off").Append(' ').Append(NetProbe.Applied.Count).Append('/').Append(NetProbe.Applied.Count + NetProbe.Failed.Count);
+            o.Append(" buffs=").Append(BuffProbe.Enabled ? "on" : "off").Append(' ').Append(BuffProbe.Applied.Count).Append('/').Append(BuffProbe.Applied.Count + BuffProbe.Failed.Count);
+            o.Append(" events=").Append(EventLog.Applied.Count).Append('/').Append(EventLog.Applied.Count + EventLog.Failed.Count);
             return o.ToString();
         }
     }

@@ -42,6 +42,10 @@ namespace ProfLog
         WaterSimUpdate,
         GroundAlign,
         LateUpdate,
+        ConnUpdate,
+        ConnLateUpdate,
+        ConnFlush,
+        ProgressionUpdate,
         CullExpired,
         UpdateProtection,
         DoSaveChunks,
@@ -58,6 +62,7 @@ namespace ProfLog
         IsChunkInSave,
         GetChunkSyncRfm,
         CullLockWait,
+        PoolsCleanup,
         MAX
     }
 
@@ -80,6 +85,7 @@ namespace ProfLog
         public static readonly long[] Ticks = new long[(int)Pr.MAX];
         public static readonly long[] Calls = new long[(int)Pr.MAX];
         public static readonly long[] Extra = new long[(int)Ex.MAX];
+        public static readonly long[] AllocBytes = new long[(int)Pr.MAX];
 
         public static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
 
@@ -89,6 +95,43 @@ namespace ProfLog
         public static readonly string[] ExtraNames = BuildExtraNames();
 
         public static readonly int MainProbeCount = (int)Pr.CullExpired;
+
+        public static readonly long[] FrameTicks = new long[(int)Pr.CullExpired];
+        public static readonly long[] FrameCalls = new long[(int)Pr.CullExpired];
+
+        public static int MainThreadId = -1;
+
+        [System.ThreadStatic]
+        private static int mainFlag;
+
+        public static bool IsMain()
+        {
+            int f = mainFlag;
+            if (f == 0)
+            {
+                if (MainThreadId < 0)
+                {
+                    return false;
+                }
+                f = (Thread.CurrentThread.ManagedThreadId == MainThreadId) ? 1 : 2;
+                mainFlag = f;
+            }
+            return f == 1;
+        }
+
+        public static void ResetFrame()
+        {
+            System.Array.Clear(FrameTicks, 0, FrameTicks.Length);
+            System.Array.Clear(FrameCalls, 0, FrameCalls.Length);
+        }
+
+        public static void AddAlloc(Pr p, long bytes)
+        {
+            if (bytes > 0L)
+            {
+                Interlocked.Add(ref AllocBytes[(int)p], bytes);
+            }
+        }
 
         private static string[] BuildNames()
         {
@@ -125,6 +168,11 @@ namespace ProfLog
             int i = (int)p;
             Interlocked.Add(ref Ticks[i], d);
             Interlocked.Increment(ref Calls[i]);
+            if (i < MainProbeCount && IsMain())
+            {
+                FrameTicks[i] += d;
+                FrameCalls[i]++;
+            }
         }
 
         public static void AddTicks(Pr p, long ticks)
@@ -143,12 +191,13 @@ namespace ProfLog
             Interlocked.Add(ref Extra[(int)e], v);
         }
 
-        public static void Snapshot(long[] ticksOut, long[] callsOut, long[] extraOut)
+        public static void Snapshot(long[] ticksOut, long[] callsOut, long[] extraOut, long[] allocOut)
         {
             for (int i = 0; i < (int)Pr.MAX; i++)
             {
                 ticksOut[i] = Interlocked.Exchange(ref Ticks[i], 0L);
                 callsOut[i] = Interlocked.Exchange(ref Calls[i], 0L);
+                allocOut[i] = Interlocked.Exchange(ref AllocBytes[i], 0L);
             }
             for (int i = 0; i < (int)Ex.MAX; i++)
             {
@@ -162,6 +211,7 @@ namespace ProfLog
             {
                 Interlocked.Exchange(ref Ticks[i], 0L);
                 Interlocked.Exchange(ref Calls[i], 0L);
+                Interlocked.Exchange(ref AllocBytes[i], 0L);
             }
             for (int i = 0; i < (int)Ex.MAX; i++)
             {

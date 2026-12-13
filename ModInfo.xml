@@ -2,8 +2,8 @@
 <xml>
     <Name value="ProfLog"/>
     <DisplayName value="ProfLog"/>
-    <Version value="1.5"/>
-    <Description value="Diagnostic, read-only: samples per-call-site main-thread and worker-thread cost, thread CPU, world state and MemoryPools free-list retention into TSV files. Also censuses live UnityEngine.Object counts and their native memory per type, plus loaded AssetBundles, to locate native memory that a dedicated server never releases. Changes nothing in the game. Console: proflog status|on|off|interval|summary|flush|where|patches|env|missing|reset|cull|cullbench|lockprobe|pools|pooldetail|native|bundles. Built for game version 3.x."/>
+    <Version value="1.6"/>
+    <Description value="Read-only server profiler writing TSV logs."/>
     <Author value="kotfoxtrot"/>
     <Website value="https://github.com/kotfoxtrot/7d2d_ProfLog"/>
 </xml>

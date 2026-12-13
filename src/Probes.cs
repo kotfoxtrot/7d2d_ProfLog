@@ -2,43 +2,96 @@ using System.Collections.Generic;
 
 namespace ProfLog
 {
+    public struct AState
+    {
+        public long T;
+        public long B;
+    }
+
     public static class Probes
     {
+        public static readonly HashSet<Pr> AllocTracked = new HashSet<Pr>
+        {
+            Pr.GmUpdate,
+            Pr.UpdateTick,
+            Pr.WorldTick,
+            Pr.TickEntities,
+            Pr.EntityActivity,
+            Pr.CopyChunks,
+            Pr.SendChunks,
+            Pr.DetermineChunks,
+            Pr.BlockTicker,
+            Pr.LetBlocksFall,
+            Pr.SleeperTick,
+            Pr.AiDirector,
+            Pr.MultiBlockMain,
+            Pr.PowerUpdate,
+            Pr.MapRender,
+            Pr.StabilityStep,
+            Pr.NetDistrib,
+            Pr.ProcessPkgs,
+            Pr.SaveSnapMain,
+            Pr.MainThreadTasks,
+            Pr.WaterSimUpdate,
+            Pr.GroundAlign,
+            Pr.LateUpdate,
+            Pr.ConnUpdate,
+            Pr.ConnLateUpdate,
+            Pr.ConnFlush
+        };
+
         public static void Pre(out long __state)
         {
             __state = Counters.On ? Counters.Now() : 0L;
         }
 
-        public static void PostGmUpdate(long __state)
+        public static void PreA(out AState __state)
         {
-            if (__state != 0L)
+            if (!Counters.On)
             {
-                Counters.Add(Pr.GmUpdate, __state);
+                __state.T = 0L;
+                __state.B = -1L;
+                return;
+            }
+            __state.B = (GcProbe.AllocProbes && Counters.IsMain()) ? GcProbe.TotalBytes() : -1L;
+            __state.T = Counters.Now();
+        }
+
+        private static void EndA(Pr p, AState s)
+        {
+            if (s.T == 0L)
+            {
+                return;
+            }
+            Counters.Add(p, s.T);
+            if (s.B >= 0L)
+            {
+                long b = GcProbe.TotalBytes();
+                if (b > s.B)
+                {
+                    Counters.AddAlloc(p, b - s.B);
+                }
             }
         }
 
-        public static void PostUpdateTick(long __state)
+        public static void PostA_GmUpdate(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.UpdateTick, __state);
-            }
+            EndA(Pr.GmUpdate, __state);
         }
 
-        public static void PostWorldTick(long __state)
+        public static void PostA_UpdateTick(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.WorldTick, __state);
-            }
+            EndA(Pr.UpdateTick, __state);
         }
 
-        public static void PostTickEntities(long __state)
+        public static void PostA_WorldTick(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.TickEntities, __state);
-            }
+            EndA(Pr.WorldTick, __state);
+        }
+
+        public static void PostA_TickEntities(AState __state)
+        {
+            EndA(Pr.TickEntities, __state);
         }
 
         public static void PostTickEntity(long __state)
@@ -49,12 +102,9 @@ namespace ProfLog
             }
         }
 
-        public static void PostEntityActivity(long __state)
+        public static void PostA_EntityActivity(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.EntityActivity, __state);
-            }
+            EndA(Pr.EntityActivity, __state);
         }
 
         public static void PostOnUpdateLive(long __state)
@@ -129,20 +179,14 @@ namespace ProfLog
             }
         }
 
-        public static void PostCopyChunks(long __state)
+        public static void PostA_CopyChunks(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.CopyChunks, __state);
-            }
+            EndA(Pr.CopyChunks, __state);
         }
 
-        public static void PostSendChunks(long __state)
+        public static void PostA_SendChunks(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.SendChunks, __state);
-            }
+            EndA(Pr.SendChunks, __state);
         }
 
         public static void PostNetChunkSetup(long __state)
@@ -153,12 +197,9 @@ namespace ProfLog
             }
         }
 
-        public static void PostDetermineChunks(long __state)
+        public static void PostA_DetermineChunks(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.DetermineChunks, __state);
-            }
+            EndA(Pr.DetermineChunks, __state);
         }
 
         public static void PostChunkTeTick(long __state)
@@ -169,115 +210,101 @@ namespace ProfLog
             }
         }
 
-        public static void PostBlockTicker(long __state)
+        public static void PostA_BlockTicker(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.BlockTicker, __state);
-            }
+            EndA(Pr.BlockTicker, __state);
         }
 
-        public static void PostLetBlocksFall(long __state)
+        public static void PostA_LetBlocksFall(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.LetBlocksFall, __state);
-            }
+            EndA(Pr.LetBlocksFall, __state);
         }
 
-        public static void PostSleeperTick(long __state)
+        public static void PostA_SleeperTick(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.SleeperTick, __state);
-            }
+            EndA(Pr.SleeperTick, __state);
         }
 
-        public static void PostAiDirector(long __state)
+        public static void PostA_AiDirector(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.AiDirector, __state);
-            }
+            EndA(Pr.AiDirector, __state);
         }
 
-        public static void PostPowerUpdate(long __state)
+        public static void PostA_MultiBlockMain(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.PowerUpdate, __state);
-            }
+            EndA(Pr.MultiBlockMain, __state);
         }
 
-        public static void PostMapRender(long __state)
+        public static void PostA_PowerUpdate(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.MapRender, __state);
-            }
+            EndA(Pr.PowerUpdate, __state);
         }
 
-        public static void PostStabilityStep(long __state)
+        public static void PostA_MapRender(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.StabilityStep, __state);
-            }
+            EndA(Pr.MapRender, __state);
         }
 
-        public static void PostNetDistrib(long __state)
+        public static void PostA_StabilityStep(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.NetDistrib, __state);
-            }
+            EndA(Pr.StabilityStep, __state);
         }
 
-        public static void PostProcessPkgs(long __state)
+        public static void PostA_NetDistrib(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.ProcessPkgs, __state);
-            }
+            EndA(Pr.NetDistrib, __state);
         }
 
-        public static void PostSaveSnapMain(long __state)
+        public static void PostA_ProcessPkgs(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.SaveSnapMain, __state);
-            }
+            EndA(Pr.ProcessPkgs, __state);
         }
 
-        public static void PostMainThreadTasks(long __state)
+        public static void PostA_SaveSnapMain(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.MainThreadTasks, __state);
-            }
+            EndA(Pr.SaveSnapMain, __state);
         }
 
-        public static void PostWaterSimUpdate(long __state)
+        public static void PostA_MainThreadTasks(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.WaterSimUpdate, __state);
-            }
+            EndA(Pr.MainThreadTasks, __state);
         }
 
-        public static void PostGroundAlign(long __state)
+        public static void PostA_WaterSimUpdate(AState __state)
         {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.GroundAlign, __state);
-            }
+            EndA(Pr.WaterSimUpdate, __state);
         }
 
-        public static void PostLateUpdate(long __state)
+        public static void PostA_GroundAlign(AState __state)
+        {
+            EndA(Pr.GroundAlign, __state);
+        }
+
+        public static void PostA_LateUpdate(AState __state)
+        {
+            EndA(Pr.LateUpdate, __state);
+        }
+
+        public static void PostA_ConnUpdate(AState __state)
+        {
+            EndA(Pr.ConnUpdate, __state);
+        }
+
+        public static void PostA_ConnLateUpdate(AState __state)
+        {
+            EndA(Pr.ConnLateUpdate, __state);
+        }
+
+        public static void PostA_ConnFlush(AState __state)
+        {
+            EndA(Pr.ConnFlush, __state);
+        }
+
+        public static void PostProgressionUpdate(long __state)
         {
             if (__state != 0L)
             {
-                Counters.Add(Pr.LateUpdate, __state);
+                Counters.Add(Pr.ProgressionUpdate, __state);
             }
         }
 
@@ -337,18 +364,6 @@ namespace ProfLog
             }
         }
 
-        public static void PostRemoveChunks(long __state, ICollection<long> _chunks)
-        {
-            if (__state != 0L)
-            {
-                Counters.Add(Pr.RemoveChunks, __state);
-                if (_chunks != null)
-                {
-                    Counters.AddExtra(Ex.ChunksRemoved, _chunks.Count);
-                }
-            }
-        }
-    
         public static void PostGroupTimestamps(long __state)
         {
             if (__state != 0L)
@@ -405,12 +420,31 @@ namespace ProfLog
             }
         }
 
-        public static void PostMultiBlockMain(long __state)
+        public static void PostRemoveChunks(long __state, ICollection<long> _chunks)
         {
             if (__state != 0L)
             {
-                Counters.Add(Pr.MultiBlockMain, __state);
+                Counters.Add(Pr.RemoveChunks, __state);
+                if (_chunks != null)
+                {
+                    Counters.AddExtra(Ex.ChunksRemoved, _chunks.Count);
+                }
             }
+        }
+
+        public static void PostPoolsCleanup(long __state)
+        {
+            if (__state == 0L)
+            {
+                return;
+            }
+            Counters.Add(Pr.PoolsCleanup, __state);
+            if (!Sampler.Running)
+            {
+                return;
+            }
+            double ms = (Counters.Now() - __state) * Counters.TicksToMs;
+            EventLog.Add("pools_cleanup", "main=" + (Counters.IsMain() ? 1 : 0), ms);
         }
     }
 }

@@ -1,27 +1,52 @@
 # ProfLog
 
 A read-only measurement mod for the 7 Days to Die dedicated server. It wraps the engine's hot call
-sites with Harmony, and every N seconds samples the counters, the world state, per-thread process
-CPU, the memory pools and Unity's native objects into TSV files.
+sites with Harmony, marks every subsystem of Unity's PlayerLoop, and every N seconds samples the
+counters, the frame time distribution, the world state, per-thread process CPU, the Boehm collector,
+process memory, the memory pools and Unity's native objects into TSV files.
 
 > Server-side Harmony mod · 7 Days to Die dedicated server 3.x · no client download · read-only
 
 ## What it does
 
-* times every call site in its patch table — 50 methods in this build — plus an outermost wrapper
+* times every call site in its patch table — 55 methods in this build — plus an outermost wrapper
   on `GameManager.Update` and a lock-wait prefix on `RegionFileManager.CullExpiredChunks`;
+* splits the whole frame into PlayerLoop subsystems with wall time, main-thread CPU and allocated
+  bytes for each, so the part of the frame outside `GameManager.Update` (physics, Mecanim, every
+  other MonoBehaviour, the frame limiter) stops being one opaque number;
+* times the Unity callbacks of entities — `Update`, `FixedUpdate`, `LateUpdate` of every `Entity`,
+  `AvatarController` and `EModelBase` subclass — and `World.TickEntity`, per entity class; on demand
+  also the `Update` of every other MonoBehaviour, per type;
+* keeps the distribution of frame times, not just the mean, and records every frame slower than a
+  threshold with its own breakdown: phases, probes, entity callbacks, GC, allocation;
+* reads the Boehm collector directly: collections, their time, bytes allocated by all threads, heap,
+  free and reclaimed bytes, and which frames a collection landed in;
+* attributes allocated bytes to the main-thread probes and to the PlayerLoop subsystems;
 * records per-thread CPU from `/proc/self/task`, so "the main thread is busy" and "the main thread
   is asleep" stop being the same number;
+* records network packages per type: parsing on the reader threads, processing on main,
+  serialization on the writer threads, with counts, bytes and time;
+* records the cost of buffs per buff and event type, and of `EntityAlive.FireEvent` per event type;
 * records world state: players, zombies, chunks, save directory size, pending resets, GC counters,
   heap and RSS;
+* breaks RSS down from `/proc/self/status`, glibc `mallinfo2` and `/proc/self/smaps`;
 * records what the `MemoryPools` free lists retain, per element type and per size class;
-* censuses live `UnityEngine.Object` counts and their native memory per type, plus the loaded
-  `AssetBundle`s, which is where a dedicated server's native memory goes and never comes back;
+* censuses live `UnityEngine.Object` counts and their native memory per type, the loaded
+  `AssetBundle`s, the components that cost the engine time (Animator, Rigidbody, colliders and
+  others), and the names and types behind the counts, which is how a leak gets a source;
+* keeps a journal of what happened when: joins and disconnects, blood moon, hordes, console
+  commands, pool cleanups, censuses;
 * writes summaries into the server log and into its own file.
 
-It changes nothing. There are no switches that alter game behaviour, no cleanup, no eviction — the
-only thing it can do to the server is cost frame time, and the one measurement that perturbs
-anything (`lockprobe`) can be turned off while running.
+It changes no game behaviour. There are no switches that alter the game, no cleanup, no eviction —
+the only thing it can do to the server is cost frame time. Three things touch more than a method
+boundary, and none of them changes what the game computes:
+
+* markers are inserted into the PlayerLoop with `PlayerLoop.SetPlayerLoop`; they only read clocks;
+* `ConnectionManager.ProcessPackages` gets a transpiler that routes the `NetPackage.ProcessPackage`
+  call through a timing wrapper which calls the same method with the same arguments;
+* the lock-wait measurement (`lockprobe`) can perturb lock ordering and can be turned off while
+  running.
 
 ## Requirements
 
@@ -38,6 +63,9 @@ Branches of this repository:
 |---|---|
 | [`3.x`](https://github.com/kotfoxtrot/7d2d_ProfLog/tree/3.x) | 3.0, 3.1, 3.2 |
 | [`2.6`](https://github.com/kotfoxtrot/7d2d_ProfLog/tree/2.6) | 2.6 |
+
+Version 1.6 is built against V 3.5 (b16), Unity 2022.3 and the Mono 6.13 runtime that ships with it.
+The Boehm collector inside that runtime reports itself as bdwgc 7.7.0.
 
 This mod is standalone: it does not need, and is not needed by, anything else. See
 [Related mods](#related-mods) for what it is usually run next to.
@@ -99,13 +127,45 @@ proflog native now           force a census right now, blocks the calling frame
 proflog native on | off      the periodic census (default on)
 proflog native every <sec>   seconds between censuses (default 300)
 proflog native cap <n>       skip byte sizing for a type with more than n objects (default 300000)
-proflog native names on|off  collect the top objects by native size (default on)
+proflog native names on|off  collect the top objects by native size and the name groups (default on)
+proflog native components on|off  census Animator, Rigidbody, colliders and other components (default on)
 
 proflog bundles              list the AssetBundles currently held by AssetBundleManager
+
+proflog phases               PlayerLoop subsystems of the last interval, ms per frame wall(cpu)
+proflog phases on | off      pause or resume the PlayerLoop markers
+proflog phases cpu on|off    main-thread CPU per subsystem (default on)
+proflog phases alloc on|off  allocated bytes per subsystem (default on)
+
+proflog frames               frame time distribution of the last interval
+proflog spike <ms>           record frames at least this slow into the spikes TSV (default 100, minimum 51)
+proflog spikes [n]           the last n recorded spike frames (default 5)
+
+proflog gc                   Boehm collector state right now and over the last interval
+proflog alloc on | off       allocated bytes per main-thread probe (default on)
+
+proflog entities             entity Unity callbacks and World.TickEntity by class, last interval
+proflog entities on | off    the entity callback timing (default on)
+proflog scripts on | off     time Update/FixedUpdate/LateUpdate of every other MonoBehaviour (default off)
+proflog scripts budget <ms>  how many ms per frame patching for scripts on|off may take (default 4)
+
+proflog net                  network packages by type, last interval
+proflog net on | off         the package timing (default on)
+proflog buffs                buff and MinEvent cost, last interval
+proflog buffs on | off       the buff timing (default on)
+
+proflog rss                  /proc status, mallinfo2 and the last smaps breakdown
+proflog rss now              run an smaps breakdown at the next sample
+proflog rss every <sec>      seconds between smaps breakdowns, 0 disables, minimum 30 (default 300)
+proflog rss mallinfo <sec>   seconds between mallinfo2 reads, 0 disables (default 60)
+
+proflog events [n]           the last n journal events (default 15)
 ```
 
 **The first thing to do after startup is `proflog patches`.** If anything in that list has failed,
-the corresponding columns stay at zero, and you need to know that before you analyse anything.
+the corresponding columns stay at zero, and you need to know that before you analyse anything. The
+list covers the patch table, the entity callbacks, the network, buff and journal hooks, and ends
+with the state of the PlayerLoop markers, the Boehm binding and the thread CPU clock.
 `proflog missing` does the same for the reflection members the probes read state through.
 
 ## Where it writes
@@ -117,7 +177,15 @@ the corresponding columns stay at zero, and you need to know that before you ana
 | `proflog_probes_<stamp>.tsv` | one row per interval: every probe's call count and total ms, plus the world state and memory columns |
 | `proflog_threads_<stamp>.tsv` | one row per thread per interval, CPU from `/proc/self/task` |
 | `proflog_pools_<stamp>.tsv` | one row per array pool per interval, with the per size class breakdown (`pooldetail off` stops it) |
-| `proflog_native_<stamp>.tsv` | one row per Unity type per census, with deltas from the previous census |
+| `proflog_native_<stamp>.tsv` | one row per Unity type per census, with deltas from the previous census and, for components, active and busy counts |
+| `proflog_names_<stamp>.tsv` | after each census: the most numerous and the fastest growing names (mesh, material) and types (scriptableobj, monobehaviour) |
+| `proflog_phases_<stamp>.tsv` | one row per PlayerLoop subsystem per interval: calls, wall ms, main-thread CPU ms, allocated KB |
+| `proflog_behaviours_<stamp>.tsv` | one row per entity class and callback per interval; with `scripts on` also one row per MonoBehaviour type |
+| `proflog_spikes_<stamp>.tsv` | one row per frame slower than the spike threshold, with that frame's breakdown |
+| `proflog_net_<stamp>.tsv` | one row per package type and direction per interval: count, bytes, ms |
+| `proflog_buffs_<stamp>.tsv` | one row per buff and event type, and per event type, per interval |
+| `proflog_events_<stamp>.tsv` | the journal, one row per event |
+| `proflog_rss_<stamp>.tsv` | one block per smaps breakdown: category totals, anonymous memory by mapping size, the largest files |
 | `proflog_summary_<stamp>.log` | the same summaries that go to the main log, with timestamps |
 
 Summaries are mirrored into the main server log with the `[ProfLog]` prefix. A separate file is
@@ -127,9 +195,12 @@ only lives in a tmux pane with limited scrollback.
 Every file starts with `#` comment lines that document its own columns, so a TSV stays readable
 without this README.
 
-Volume over 12 h at a 10 s interval: probes ≈ 4–6 MB, threads ≈ 10–15 MB, summary ≈ 1 MB. The pools
-file adds one row per array pool per sample; the native file adds one row per censused type per
-census, and censuses default to one every 300 s.
+Volume over 12 h at a 10 s interval, measured with version 1.5: probes ≈ 4–6 MB, threads ≈ 10–15 MB,
+summary ≈ 1 MB. The pools file adds one row per array pool per sample; the native file adds one row
+per censused type per census, and censuses default to one every 300 s. Version 1.6 makes the probes
+row wider and adds the files above; of those, phases, net and buffs grow with every sample (one row
+per active subsystem, package type or buff), the others only with spikes, events, censuses and smaps
+breakdowns. Their volume has not been measured on a live server yet.
 
 ## What each probe answers
 
@@ -156,7 +227,9 @@ FrameWall − mainCpu                  = how much the thread actually sleeps
 `mainCpu` is taken from `/proc/self/task/<pid>/stat` over the same interval and divided by the frame
 count. It is what separates "sleeping" from "computing something uncovered": if `offUpdate` is large
 while `idle` is small, then real work is happening outside `GameManager.Update` — Physics, Mecanim,
-foreign MonoBehaviours.
+foreign MonoBehaviours. [PlayerLoop phases](#playerloop-phases) and
+[entity callbacks](#entity-callbacks-and-scripts) take that remainder apart; `main_cpu_ms` is the
+same main-thread CPU as a probes column.
 
 ### Composition of the main thread
 
@@ -175,9 +248,150 @@ foreign MonoBehaviours.
 | `StabilityStep` | a budget of 3 ms per 0.1 s — is it being exhausted |
 | `BuffsTick`, `EntityActivity`, `NetDistrib`, `PowerUpdate`, `ProcessPkgs` | entity buffs, activity update, entity distribution, power grid, packet reception on main |
 | `BlockTicker`, `LetBlocksFall`, `SleeperTick`, `AiDirector`, `DetermineChunks`, `GroundAlign`, `MainThreadTasks`, `WaterSimUpdate`, `LateUpdate` | the rest of the frame |
+| `ConnUpdate`, `ConnLateUpdate`, `ConnFlush` | `ConnectionManager.Update`, `LateUpdate` and `FlushClientSendQueues`. `ConnectionManager` is its own MonoBehaviour, so this runs **outside** `GameManager.Update`; `ConnUpdate` contains `ProcessPkgs` and `ConnFlush` |
+| `ProgressionUpdate` | `Progression.Update`, called from `EntityAlive.Update` every frame for every living entity, also outside `GameManager.Update` |
 
 The difference between `GmUpdate_ms` and the sum of the nested probes is what the probes do not
 cover: mods, the Unity part of the frame, Mecanim, physics.
+
+### PlayerLoop phases
+
+At game start a marker is inserted before every leaf subsystem of the current PlayerLoop and one
+after the last subsystem of the last phase. A marker reads the clock, the main thread's CPU clock
+(`clock_gettime(CLOCK_THREAD_CPUTIME_ID)`) and the collector's allocated-bytes counter, and charges
+the span since the previous marker to the subsystem that ran in it. The result is a complete
+partition of the frame:
+
+* `phases` TSV — one row per subsystem, e.g. `FixedUpdate.PhysicsFixedUpdate`,
+  `Update.ScriptRunBehaviourUpdate`, `PreLateUpdate.DirectorUpdateAnimationBegin`, with `calls`,
+  `wall_ms`, `cpu_ms` and `alloc_kb`;
+* probes columns `ph_<phase>_ms` and `ph_<phase>_cpu_ms` — the same summed per top-level phase;
+* `OutsideLoop` — from the end of `PostLateUpdate` to the start of the next frame's
+  `Initialization`;
+* `fixed_steps` — how many times the `FixedUpdate` phase ran; physics cost scales with it.
+
+`wall_ms` much larger than `cpu_ms` means the main thread was waiting in that subsystem: the frame
+limiter, job completion on the worker threads, or a world stopped by the collector. Wherever the
+frame limiter sleeps, it shows up as one such subsystem or as `OutsideLoop`.
+
+`Update.ScriptRunBehaviourUpdate` contains every `MonoBehaviour.Update`, including
+`GameManager.Update` (`UpdateOuter`) and `ConnectionManager.Update` (`ConnUpdate`), so the rest of
+it is everybody else's `Update`. The game itself never calls `SetPlayerLoop`. If another mod replaces
+the loop later and the markers stop firing, ProfLog notices within two seconds, moves the frame
+clock back to `GameManager.Update` and writes a `phases_lost` event.
+
+### Frame time distribution and spikes
+
+The frame clock ticks at the first PlayerLoop marker, or at `GameManager.Update` if the markers are
+not installed. Unlike `FrameWall` it keeps gaps over 2 s, because a multi-second stall is exactly
+what it is for. Per interval:
+
+* `fw_frames fw_max_ms fw_p50_ms fw_p95_ms fw_p99_ms` — from a 1 ms histogram up to 300 ms and
+  coarse buckets above;
+* `fw_ge60 fw_ge75 fw_ge100 fw_ge250 fw_ge500 fw_ge1000` — frames that took at least that many ms;
+* `spikes spikes_dropped` — frames written to the spikes TSV, and those over the per-interval cap
+  of 32;
+* `gc_frames gc_frame_max_ms gc_frame_sum_ms` — frames in which the collector's `gc_no` advanced,
+  and their full wall time.
+
+Every frame at least `proflog spike <ms>` long gets a row in the spikes TSV: its wall and CPU time,
+the collections, collector time and bytes allocated in it, players, zombies and entities, the
+`FixedUpdate` steps, the wall time of each PlayerLoop phase, of each entity callback family and of
+every main-thread probe in that frame, and the five subsystems that took the longest. The per-frame
+values are kept by counters that only the main thread writes and that reset at every frame
+boundary, so one row describes exactly one frame.
+
+### Entity callbacks and scripts
+
+Every `Update`, `FixedUpdate` and `LateUpdate` declared by a subclass of `Entity`,
+`AvatarController` or `EModelBase` is patched, and so is `World.TickEntity`. Only the outermost
+override is timed — base calls are folded into it — so the rows of one callback add up without
+double counting. The time is charged to the entity's class: `player zombie bandit enemyanimal animal
+drone npc vehicle turret item fallingblock container other`; for avatars and models that is the
+class of the entity they belong to.
+
+| family | where it runs |
+|---|---|
+| `Entity.Update`, `Entity.FixedUpdate`, `Entity.LateUpdate` | Unity callbacks of the entity itself, outside `GameManager.Update` |
+| `Avatar.*` | the animation controller, outside `GameManager.Update` |
+| `EModel.*` | the entity model, outside `GameManager.Update` |
+| `World.TickEntity` | the game's entity tick, inside `TickEntities` |
+
+The behaviours TSV has one row per class and family; the probes row has the family totals as
+`ent_<family>_ms`.
+
+`proflog scripts on` does the same for the `Update`, `FixedUpdate` and `LateUpdate` of every other
+MonoBehaviour in the game and mod assemblies, one row per declaring type. It is off by default
+because it patches several hundred methods; the patching runs on the main thread a few ms per frame
+(`proflog scripts budget`) instead of freezing it once, and `scripts off` removes the patches the
+same way.
+
+### Allocations
+
+`GC_get_total_bytes` is read before and after each of 26 main-thread probes that run a few times per
+frame (`GmUpdate`, `UpdateTick`, `WorldTick`, `TickEntities`, `NetDistrib`, `ConnUpdate` and the
+like) and at every PlayerLoop marker. The difference lands in `<probe>_alloc_kb` and in the
+`alloc_kb` column of the phases TSV. Per-entity and per-raycast probes are not tracked, the read
+would cost more than the call. Other threads allocate at the same time and Boehm counts bytes when a
+thread refills its free list rather than per object, so a single interval is approximate and the
+average over many is what to read.
+
+### Boehm collector
+
+The collector's own counters are bound at startup through `dlsym` from the Mono runtime library, and
+`GC_start_performance_measurement` is switched on.
+
+| column | source |
+|---|---|
+| `bdw_gc_n` | collections in the interval, `GC_get_gc_no` |
+| `bdw_gc_ms` | `GC_get_full_gc_total_time` delta |
+| `bdw_alloc_mb` | bytes allocated by all threads, `GC_get_total_bytes` delta |
+| `bdw_heap_mb`, `bdw_free_mb`, `bdw_unmapped_mb`, `bdw_since_gc_mb` | heap without unmapped pages, free in it, unmapped, allocated since the last collection |
+| `bdw_reclaimed_mb` | bytes freed by collections in the interval, from `GC_get_prof_stats` |
+| `bdw_os_mb` | bytes obtained from the OS; −1, because bdwgc 7.7 does not report it |
+| `bdw_markers` | marker threads |
+
+`proflog gc` prints the same right now, together with the incremental mode and time slice as Mono
+and Unity see them. If the symbols cannot be resolved, the columns read −1 and `proflog patches`
+says why.
+
+### Network packages
+
+| direction | where | bytes |
+|---|---|---|
+| `recv_parse` | `NetPackageManager.ParsePackage` on the per-connection reader threads | payload read from the stream |
+| `process` | `NetPackage.ProcessPackage` on the main thread, from `ConnectionManager.ProcessPackages` | — |
+| `send_serialize` | `NetConnectionSimple.WriteToPackageStagingStream` on the per-connection writer threads | payload written |
+
+One row per package type and direction per interval. A package broadcast to N players is serialized
+N times and counted N times — that is the work the writer threads actually do.
+
+### Buffs and events
+
+`BuffClass.FireEvent` is timed per buff and event type: which buff, on which event, how many times
+and how long. The top rows by time are written, the rest are folded into one `(other N)` row.
+`EntityAlive.FireEvent` is timed per event type; it contains progression, buffs and items. Both are
+inclusive: an event fired from inside another is counted in both.
+
+### Journal
+
+`player_spawn` and `player_disconnect` with the entity and the player count after it,
+`bloodmoon_start` and `bloodmoon_end`, `horde_start` with the spawn type, `console` with only the
+command name, where it came from (`player`, `remote`, `server`) and how long it took, `pools_cleanup`
+with its duration (vanilla and PoolGuard both go through `MemoryPools.Cleanup`), `census` with its
+total and worst-step time, `scripts_probe` and `phases_lost`. Use it to line spikes up with what
+was happening.
+
+### Process memory
+
+| column | source |
+|---|---|
+| `rss_anon_mb rss_file_mb rss_shmem_mb swap_mb rss_hwm_mb threads` | `/proc/self/status` every sample |
+| `malloc_arena_mb malloc_mmap_mb malloc_inuse_mb malloc_free_mb malloc_age_s` | glibc `mallinfo2`, every 60 s by default because it walks every arena |
+
+Every 300 s by default, and on `proflog rss now`, `/proc/self/smaps` is broken down into the rss TSV:
+totals per category (`anon brk stack anon_named special lib dll asset file deleted`), anonymous
+memory by mapping size (`size>=1G` … `size<1M`), and the largest files by RSS.
 
 ### Worker threads
 
@@ -266,12 +480,30 @@ arrays of size class N parked in the free list right now.
 
 ### Native objects and bundles
 
-A census walks `Resources.FindObjectsOfTypeAll` for 15 Unity types — `Mesh`, `Texture2D`,
-`Texture2DArray`, `Cubemap`, `RenderTexture`, `Material`, `Shader`, `GameObject`, `Transform`,
-`Sprite`, `AudioClip`, `AnimationClip`, `ScriptableObject`, `TextAsset`, `Font` — and sizes each
-object with `Profiler.GetRuntimeMemorySizeLong`. It runs on the main thread, and only every
+A census walks `Resources.FindObjectsOfTypeAll` for 14 Unity types — `Mesh`, `Texture2D`,
+`Texture2DArray`, `Cubemap`, `RenderTexture`, `Material`, `Shader`, `GameObject`, `Sprite`,
+`AudioClip`, `AnimationClip`, `ScriptableObject`, `TextAsset`, `Font` — and sizes each object with
+`Profiler.GetRuntimeMemorySizeLong`. It runs on the main thread, and only every
 `proflog native every <sec>` seconds (300 by default) because the walk is expensive; `nat_age_s`
 says how stale the `nat_*` columns in the probes row are.
+
+The census is spread over frames, one type per frame, so the cost of a census is the cost of its
+most expensive type rather than of all of them at once. `nat_census_ms` is the sum, `nat_step_max_ms`
+the single worst frame. `Transform` is not censused: every `GameObject` has exactly one, and the
+counts were always equal.
+
+Components are censused the same way with `Object.FindObjectsByType`, inactive objects excluded and
+no sizing: `animator rigidbody charctrl meshcollider boxcollider capsulecollider spherecollider
+meshrenderer skinnedmesh particlesys audiosource light monobehaviour`. For them the native TSV adds
+`active` — enabled and active in the hierarchy — and `busy`, which is type specific: Animators with
+`cullingMode = AlwaysAnimate`, Rigidbodies that are awake and not kinematic, SkinnedMeshRenderers
+with `updateWhenOffscreen`, ParticleSystems and AudioSources that are playing.
+
+The names TSV is what turns "this type grows" into "this is what grows". `mesh` and `material` are
+grouped by object name — an instantiated material is called `<name> (Instance)` — `scriptableobj`
+and `monobehaviour` by concrete type. After every census it gets the 25 most numerous keys of each
+type and the 15 other keys that grew the most, with `d_count` from the previous census; the
+`native growth:` summary line shows the leaders.
 
 These objects are released only by `Object.Destroy`, `AssetBundle.Unload` or
 `Resources.UnloadUnusedAssets`, and a dedicated server never calls the last one. `d_count` and
@@ -289,8 +521,16 @@ and read 0 if the player build has the profiler compiled out.
 ## Summary output
 
 Every `proflog summary <n>` samples (6 by default) a block goes to the log and to the summary file:
-a headline `work=… fps=… ply=… chk=…` line, `main ms/frame:` and `worker ms/s:` top lists, the
-`frame:` decomposition, two `cull:` lines, the `pools:` lines, the `native:` lines and a `mem:` line.
+a headline `work=… fps=… ply=… chk=…` line, `main ms/frame:` and `worker ms/s:` top lists (with KB
+allocated where tracked), the `frame:` decomposition, `frames:` with the percentiles and spikes,
+`phases ms/frame wall(cpu):` with the eight heaviest subsystems, `gc:`, `entities ms/frame:` by
+family, class and — with `scripts on` — type, `net ms/s:` per direction, `buffs ms/frame:`, two
+`cull:` lines, the `pools:` lines, the `native:` lines including `native growth:`, and a `mem:` line
+with RSS parts and malloc.
+
+On the first sample after startup an `env@running:` line repeats the environment as it is once the
+world runs. The line written at startup reads `targetFrameRate=-1`, because the game sets 20 only
+after the start event ProfLog listens to.
 
 ```
 cull: 17.53ms/call x9.42/s = 165ms/s | wait=.. prot=.. gts=.. rem=.. scan=.. (..ns/key over .. keys)
@@ -343,8 +583,26 @@ dirty flags, `maxChunkAge`, `maxBytes`, and the state of `lockprobe`.
 - A failed patch is not an error: the mod logs it, keeps running and leaves that column at zero.
   `proflog patches` and `proflog missing` are the authoritative list of what is actually being
   measured in this session.
-- The native census blocks the frame it runs in. At the default 300 s interval that is one slow
-  frame every five minutes; `proflog native off` removes it entirely.
+- The native census blocks each frame it runs in, one type per frame. The worst single type is
+  `GameObject` on a populated world; `nat_step_max_ms` shows what it costs, and
+  `proflog native off` removes the census entirely.
+- The measurement itself costs frame time, and version 1.6 adds a lot of it: about 130 PlayerLoop
+  markers per frame, each with a CPU clock syscall and an allocated-bytes read, and a prefix and a
+  postfix on every entity callback — thousands of calls per frame with a full server. The total has
+  not been measured on a live server yet. `proflog phases cpu off`, `proflog phases alloc off`,
+  `proflog entities off`, `proflog buffs off` and `proflog net off` take the largest parts away
+  without a restart.
+- `bdw_gc_ms` comes from `GC_get_full_gc_total_time`. Whether the bdwgc 7.7 inside Unity adds the
+  incremental steps to it has not been verified; `gc_frame_*` measures the frames that contained a
+  collection either way.
+- Allocation columns are approximations, see [Allocations](#allocations).
+- `NetConnectionSteam` serializes packages inline and is not covered by `send_serialize`.
+- Reading `/proc/self/smaps` holds the process memory map lock for as long as the read takes, and
+  the rss TSV records how long that was (`scan_ms`). Other threads that map or unmap memory in that
+  time wait. That is why the breakdown runs every 300 s and not every sample.
+- Exceptions inside the frame clock or the PlayerLoop markers would land in the game's own frame.
+  Both catch them, switch themselves off and log the reason; `proflog` shows `FAULTED` or
+  `disabled after error`.
 
 ## Related mods
 

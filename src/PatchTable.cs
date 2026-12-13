@@ -97,7 +97,12 @@ namespace ProfLog
             new Target(Pr.OptimizeLayouts, "RegionFileAccessMultipleChunks", "OptimizeLayouts"),
             new Target(Pr.IsChunkInSave, "RegionFileManager", "isChunkInSaveDir"),
             new Target(Pr.GetChunkSyncRfm, "RegionFileManager", "GetChunkSync", new Type[] { typeof(long) }),
-            new Target(Pr.MultiBlockMain, "MultiBlockManager", "MainThreadUpdate", true)
+            new Target(Pr.MultiBlockMain, "MultiBlockManager", "MainThreadUpdate", true),
+            new Target(Pr.ConnUpdate, "ConnectionManager", "Update", true),
+            new Target(Pr.ConnLateUpdate, "ConnectionManager", "LateUpdate"),
+            new Target(Pr.ConnFlush, "ConnectionManager", "FlushClientSendQueues"),
+            new Target(Pr.ProgressionUpdate, "Progression", "Update", Type.EmptyTypes),
+            new Target(Pr.PoolsCleanup, "MemoryPools", "Cleanup", Type.EmptyTypes)
         };
 
         public static void Warmup()
@@ -118,7 +123,15 @@ namespace ProfLog
                     ParameterInfo[] ps = m.GetParameters();
                     try
                     {
-                        if (ps.Length == 1)
+                        if (ps.Length == 1 && ps[0].ParameterType == typeof(AState))
+                        {
+                            AState st;
+                            st.T = t;
+                            st.B = -1L;
+                            m.Invoke(null, new object[] { st });
+                            done++;
+                        }
+                        else if (ps.Length == 1)
                         {
                             one[0] = t;
                             m.Invoke(null, one);
@@ -217,7 +230,8 @@ namespace ProfLog
         public static void ApplyAll(Harmony harmony)
         {
             MethodInfo pre = AccessTools.Method(typeof(Probes), "Pre");
-            if (pre == null)
+            MethodInfo preA = AccessTools.Method(typeof(Probes), "PreA");
+            if (pre == null || preA == null)
             {
                 Log.Error("[ProfLog] Pre method not found, aborting patch phase");
                 return;
@@ -251,14 +265,15 @@ namespace ProfLog
                         continue;
                     }
 
-                    MethodInfo post = AccessTools.Method(typeof(Probes), "Post" + t.Probe.ToString());
+                    bool alloc = Probes.AllocTracked.Contains(t.Probe);
+                    MethodInfo post = AccessTools.Method(typeof(Probes), (alloc ? "PostA_" : "Post") + t.Probe.ToString());
                     if (post == null)
                     {
                         Failed.Add(label + " [postfix missing]");
                         continue;
                     }
 
-                    HarmonyMethod hpre = new HarmonyMethod(pre);
+                    HarmonyMethod hpre = new HarmonyMethod(alloc ? preA : pre);
                     HarmonyMethod hpost = new HarmonyMethod(post);
                     if (t.Outermost)
                     {
