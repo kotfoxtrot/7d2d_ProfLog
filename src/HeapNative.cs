@@ -102,11 +102,41 @@ namespace ProfLog
         public long Bytes;
     }
 
+    public sealed class HeapResolveStats
+    {
+        public long State;
+        public long DomainSlot;
+        public long RuntimeInfoOffset;
+        public long RuntimeInfoSlot;
+        public long ResolvedTotal;
+        public long AttemptsTotal;
+        public long OpResolved;
+        public long OpAttempts;
+        public long OpUs;
+        public long OpBudgetHits;
+        public long Negative;
+        public long NegativeOverflow;
+        public long CheckOk;
+        public long CheckBad;
+        public string Note = "";
+
+        public string Short()
+        {
+            if (State != 1)
+            {
+                return "vtables " + Note;
+            }
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "resolved {0} new types in {1:F1}ms ({2} tries{3}), {4} total",
+                OpResolved, OpUs / 1000.0, OpAttempts, OpBudgetHits > 0 ? ", budget hit " + OpBudgetHits : "", ResolvedTotal);
+        }
+    }
+
     public sealed class HeapCensusResult
     {
         public int Rc;
         public string Error = "";
         public HeapCensusStats Stats;
+        public HeapResolveStats Resolve;
         public double WallMs;
         public readonly List<HeapTypeRow> Types = new List<HeapTypeRow>(32768);
         public readonly List<HeapBigRow> Big = new List<HeapBigRow>();
@@ -119,9 +149,61 @@ namespace ProfLog
         public int Rc;
         public string Error = "";
         public HeapWalkStats Stats;
+        public HeapResolveStats Resolve;
         public HeapPartStats[] Parts = new HeapPartStats[0];
         public double WallMs;
         public readonly List<HeapTopRow> Top = new List<HeapTopRow>();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HeapHoldersStats
+    {
+        public long GcUs;
+        public long StopUs;
+        public long RefreshUs;
+        public long PickUs;
+        public long ScanUs;
+        public long NamesUs;
+        public long Retries;
+        public long Levels;
+        public long Nodes;
+        public long NodeOverflow;
+        public long SampleOverflow;
+        public long Thinned;
+        public long GcNoBefore;
+        public long GcNoAfter;
+    }
+
+    public sealed class HeapHolderTotal
+    {
+        public int Target;
+        public string Type;
+        public long Count;
+        public long Bytes;
+        public long Samples;
+        public long Step;
+    }
+
+    public sealed class HeapHolderRow
+    {
+        public int Target;
+        public int Level;
+        public int Kind;
+        public long Samples;
+        public long Bytes;
+        public double Count;
+        public string Path;
+    }
+
+    public sealed class HeapHoldersResult
+    {
+        public int Rc;
+        public string Error = "";
+        public HeapHoldersStats Stats;
+        public HeapResolveStats Resolve;
+        public double WallMs;
+        public readonly List<HeapHolderTotal> Totals = new List<HeapHolderTotal>();
+        public readonly List<HeapHolderRow> Rows = new List<HeapHolderRow>(4096);
     }
 
     public static class HeapNative
@@ -194,6 +276,21 @@ namespace ProfLog
         private delegate int FnCensus(int topK, int depth, out HeapCensusStats stats, RowCb rows, KindCb kinds, UnknownCb unknown, int unknownMax, BigCb big);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void HoldTotalCb(int target, IntPtr type, long count, long bytes, long samples, long step);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void HoldRowCb(int target, int level, int kind, long samples, long bytes, double count, IntPtr path);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnVtres([Out] long[] values, int n);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr FnVtresNote();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int FnHolders(IntPtr[] monoTypes, int n, int samples, int depth, out HeapHoldersStats stats, HoldTotalCb totals, HoldRowCb rows);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int FnWalk(IntPtr[] roots, int[] starts, int nparts, ulong[] stopMasks, ulong[] allowMasks, int maxMs, long maxObjects,
             int topN, int refreshSec, [In, Out] HeapPartStats[] parts, out HeapWalkStats stats, TopCb top);
 
@@ -212,6 +309,14 @@ namespace ProfLog
         private static FnAnchorSet anchorSet;
         private static FnCensus census;
         private static FnWalk walk;
+        private static FnHolders holders;
+        private static FnVtres vtres;
+        private static FnVtresNote vtresNote;
+
+        public static bool HoldersAvailable
+        {
+            get { return Available && holders != null; }
+        }
 
         private static T Bind<T>(IntPtr h, string name) where T : class
         {
@@ -249,6 +354,9 @@ namespace ProfLog
                 anchorSet = Bind<FnAnchorSet>(h, "ph_anchor_set");
                 census = Bind<FnCensus>(h, "ph_census");
                 walk = Bind<FnWalk>(h, "ph_walk");
+                holders = Bind<FnHolders>(h, "ph_holders");
+                vtres = Bind<FnVtres>(h, "ph_vtres");
+                vtresNote = Bind<FnVtresNote>(h, "ph_vtres_note");
                 if (version == null || init == null || isObject == null || census == null || walk == null || anchorSet == null || typesRefresh == null)
                 {
                     State = "library symbols missing";
@@ -283,6 +391,55 @@ namespace ProfLog
                 Available = false;
                 State = "failed: " + ex.GetType().Name + ": " + ex.Message;
             }
+        }
+
+        public static HeapResolveStats Resolve()
+        {
+            HeapResolveStats r = new HeapResolveStats();
+            if (vtres == null)
+            {
+                r.State = -2;
+                r.Note = "not in this library";
+                return r;
+            }
+            try
+            {
+                long[] v = new long[14];
+                vtres(v, v.Length);
+                r.State = v[0];
+                r.DomainSlot = v[1];
+                r.RuntimeInfoOffset = v[2];
+                r.RuntimeInfoSlot = v[3];
+                r.ResolvedTotal = v[4];
+                r.AttemptsTotal = v[5];
+                r.OpResolved = v[6];
+                r.OpAttempts = v[7];
+                r.OpUs = v[8];
+                r.OpBudgetHits = v[9];
+                r.Negative = v[10];
+                r.NegativeOverflow = v[11];
+                r.CheckOk = v[12];
+                r.CheckBad = v[13];
+                r.Note = (vtresNote != null) ? Str(vtresNote()) : "";
+            }
+            catch (Exception ex)
+            {
+                r.State = -3;
+                r.Note = ex.GetType().Name + ": " + ex.Message;
+            }
+            return r;
+        }
+
+        public static string ResolveLine()
+        {
+            HeapResolveStats r = Resolve();
+            if (r.State != 1)
+            {
+                return "vtables: " + (r.State == 0 ? "waiting for the first type refresh" : r.Note);
+            }
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "vtables: {0} | resolved beyond the class list {1} of {2} tries, negative cache {3}{4}",
+                r.Note, r.ResolvedTotal, r.AttemptsTotal, r.Negative, r.NegativeOverflow > 0 ? " (overflow " + r.NegativeOverflow + ")" : "");
         }
 
         public static string LastError()
@@ -437,10 +594,58 @@ namespace ProfLog
                 Stopwatch sw = Stopwatch.StartNew();
                 r.Rc = census(topK, depth, out r.Stats, rows, kinds, unknown, unknownMax, big);
                 r.WallMs = sw.Elapsed.TotalMilliseconds;
+                r.Resolve = Resolve();
                 GC.KeepAlive(rows);
                 GC.KeepAlive(kinds);
                 GC.KeepAlive(unknown);
                 GC.KeepAlive(big);
+                if (r.Rc != 0)
+                {
+                    r.Error = LastError();
+                }
+            }
+            catch (Exception ex)
+            {
+                r.Rc = -9;
+                r.Error = ex.GetType().Name + ": " + ex.Message;
+            }
+            finally
+            {
+                Monitor.Exit(Gate);
+            }
+            return r;
+        }
+
+        public static HeapHoldersResult Holders(IList<Type> targets, int samples, int depth)
+        {
+            HeapHoldersResult r = new HeapHoldersResult();
+            if (!HoldersAvailable)
+            {
+                r.Rc = -1;
+                r.Error = Available ? "library has no ph_holders" : State;
+                return r;
+            }
+            IntPtr[] handles = new IntPtr[targets.Count];
+            for (int i = 0; i < targets.Count; i++)
+            {
+                handles[i] = targets[i].TypeHandle.Value;
+            }
+            if (!Monitor.TryEnter(Gate))
+            {
+                r.Rc = -2;
+                r.Error = "busy, a heap walk is running";
+                return r;
+            }
+            try
+            {
+                HoldTotalCb totals = (t, type, c, b, s, step) => r.Totals.Add(new HeapHolderTotal { Target = t, Type = Str(type), Count = c, Bytes = b, Samples = s, Step = step });
+                HoldRowCb rows = (t, level, kind, s, b, c, path) => r.Rows.Add(new HeapHolderRow { Target = t, Level = level, Kind = kind, Samples = s, Bytes = b, Count = c, Path = Str(path) });
+                Stopwatch sw = Stopwatch.StartNew();
+                r.Rc = holders(handles, handles.Length, samples, depth, out r.Stats, totals, rows);
+                r.WallMs = sw.Elapsed.TotalMilliseconds;
+                r.Resolve = Resolve();
+                GC.KeepAlive(totals);
+                GC.KeepAlive(rows);
                 if (r.Rc != 0)
                 {
                     r.Error = LastError();
@@ -503,6 +708,7 @@ namespace ProfLog
                 Stopwatch sw = Stopwatch.StartNew();
                 r.Rc = walk(roots, starts, nparts, stopMasks, allowMasks, maxMs, maxObjects, topN, refreshSec, r.Parts, out r.Stats, top);
                 r.WallMs = sw.Elapsed.TotalMilliseconds;
+                r.Resolve = Resolve();
                 GC.KeepAlive(top);
                 GC.KeepAlive(partRoots);
                 if (r.Rc != 0)

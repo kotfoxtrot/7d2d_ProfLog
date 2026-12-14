@@ -4,7 +4,7 @@
     <TargetFramework>net48</TargetFramework>
     <AssemblyName>ProfLog</AssemblyName>
     <RootNamespace>ProfLog</RootNamespace>
-    <Version>1.7.0</Version>
+    <Version>1.8.0</Version>
     <LangVersion>8</LangVersion>
     <Nullable>disable</Nullable>
     <Optimize>true</Optimize>

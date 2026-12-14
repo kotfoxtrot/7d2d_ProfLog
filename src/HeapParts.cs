@@ -34,6 +34,7 @@ namespace ProfLog
         public double WallMs;
         public long UsedBytes;
         public HeapWalkStats Stats;
+        public HeapResolveStats Resolve;
         public readonly List<HeapPartRow> Rows = new List<HeapPartRow>();
     }
 
@@ -86,6 +87,7 @@ namespace ProfLog
             defs = new Def[]
             {
                 new Def { Name = "chunks", Anchors = new[] { "Chunk" }, Collect = CollectChunks },
+                new Def { Name = "meshes", Anchors = new[] { "VoxelMeshLayer", "VoxelMesh" }, Collect = CollectMeshes },
                 new Def { Name = "pools", Anchors = new string[0], AllowAlso = new[] { "chunks" }, Collect = CollectPools },
                 new Def { Name = "region", Anchors = new[] { "RegionFileManager", "RegionFileAccessAbstract" }, Collect = CollectRegion },
                 new Def { Name = "world_gen", Anchors = new[] { "ChunkProviderGenerateWorld", "WorldBiomeProviderFromImage", "WorldDecoratorPOIFromImage", "HeightMap" }, Collect = CollectWorldGen },
@@ -93,7 +95,10 @@ namespace ProfLog
                 new Def { Name = "decorations", Anchors = new[] { "DecoManager", "DecoChunk" }, Collect = CollectDecorations },
                 new Def { Name = "dynamic_mesh", Anchors = new[] { "DynamicMeshManager", "DynamicMeshContainer" }, Collect = CollectDynamicMesh },
                 new Def { Name = "entities", Anchors = new[] { "Entity" }, Collect = CollectEntities },
-                new Def { Name = "maps", Anchors = new[] { "MapChunkDatabase" }, Collect = CollectMaps },
+                new Def { Name = "maps", Anchors = new[] { "MapChunkDatabase", "MapChunkDatabaseByRegion" }, Collect = CollectMaps },
+                new Def { Name = "net", Anchors = new[] { "NetConnectionAbs" }, Collect = CollectNet },
+                new Def { Name = "vortexmap", Anchors = new[] { "VortexMap.Render.MapRaster", "VortexMap.Render.TileStore", "VortexMap.Render.TileEncoder", "VortexMap.Render.TileGrid" }, Collect = CollectVortexMap },
+                new Def { Name = "web", Anchors = new[] { "Webserver.Web", "Webserver.UrlHandlers.AbsHandler" }, Collect = CollectWeb },
                 new Def { Name = "persistent_players", Anchors = new[] { "PersistentPlayerList", "PersistentPlayerData" }, Collect = CollectPersistent },
                 new Def { Name = "pathfinding", Anchors = new[] { "AstarManager", "Pathfinding.AstarData", "Pathfinding.NavGraph" }, Collect = CollectPathfinding },
                 new Def { Name = "definitions", Anchors = new[] { "Block", "ItemClass", "EntityClass", "BuffClass", "Recipe", "ProgressionClass", "QuestClass", "BiomeDefinition", "WorldBiomes", "LootContainer" }, Collect = CollectDefinitions }
@@ -119,15 +124,29 @@ namespace ProfLog
             return clock.Elapsed.TotalSeconds - lastRunSec >= every;
         }
 
+        private static readonly Dictionary<string, Type> typeCache = new Dictionary<string, Type>();
+
         private static Type FindType(string name)
         {
-            Type t = null;
+            Type t;
+            lock (typeCache)
+            {
+                if (typeCache.TryGetValue(name, out t))
+                {
+                    return t;
+                }
+            }
+            t = null;
             try
             {
                 t = AccessTools.TypeByName(name);
             }
             catch
             {
+            }
+            lock (typeCache)
+            {
+                typeCache[name] = t;
             }
             if (t == null)
             {
@@ -171,7 +190,7 @@ namespace ProfLog
                 typeof(Type), typeof(MemberInfo), typeof(Assembly), typeof(Module), typeof(Delegate), typeof(Thread), typeof(AppDomain)
             };
             List<Type> world = new List<Type>();
-            string[] worldNames = { "World", "WorldBase", "WorldChunkCache", "ChunkManager", "GameManager", "ConnectionManager" };
+            string[] worldNames = { "World", "WorldBase", "WorldChunkCache", "ChunkManager", "GameManager", "ConnectionManager", "ClientInfo" };
             for (int k = 0; k < worldNames.Length; k++)
             {
                 Type t = FindType(worldNames[k]);
@@ -258,6 +277,7 @@ namespace ProfLog
             run.Rc = w.Rc;
             run.Error = w.Error;
             run.Stats = w.Stats;
+            run.Resolve = w.Resolve;
             run.WallMs = w.WallMs;
             run.UsedBytes = GC.GetTotalMemory(false);
             if (w.Rc == 0)
@@ -359,6 +379,7 @@ namespace ProfLog
             }
             ChunkCluster cc = w.ChunkCache;
             List<Chunk> chunks = new List<Chunk>(8192);
+            lastChunks = chunks;
             ReaderWriterLockSlim sync = cc.sync;
             if (!sync.TryEnterReadLock(200))
             {
@@ -398,6 +419,169 @@ namespace ProfLog
             }
             return string.Format(Inv, "chunks={0} tile_entities={1} game_used_mem={2:F1}MB{3}", roots.Count, tiles, usedMem / 1048576.0,
                 failed > 0 ? " unreadable=" + failed : "");
+        }
+
+        private static List<Chunk> lastChunks = new List<Chunk>();
+
+        private static string CollectMeshes(List<object> roots)
+        {
+            List<Chunk> chunks = lastChunks;
+            int pending = 0;
+            int holding = 0;
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                Chunk c = chunks[i];
+                VoxelMeshLayer[] layers = (c != null) ? c.m_meshLayers : null;
+                if (layers == null)
+                {
+                    continue;
+                }
+                int before = pending;
+                for (int k = 0; k < layers.Length; k++)
+                {
+                    VoxelMeshLayer l = layers[k];
+                    if (l != null)
+                    {
+                        roots.Add(l);
+                        pending++;
+                    }
+                }
+                if (pending > before)
+                {
+                    holding++;
+                }
+            }
+            object pool = StateReader.StaticMember(FindType("MemoryPools"), "poolVML");
+            if (pool != null)
+            {
+                roots.Add(pool);
+            }
+            return string.Format(Inv, "pending_layers={0} in_chunks={1} pooled={2} instances={3}",
+                pending, holding, StateReader.Count(StateReader.Member(pool, "pool")), StateReader.StaticMember(FindType("VoxelMeshLayer"), "InstanceCount") ?? "?");
+        }
+
+        private static string CollectNet(List<object> roots)
+        {
+            ConnectionManager cm = SingletonMonoBehaviour<ConnectionManager>.Instance;
+            if (cm == null || cm.Clients == null)
+            {
+                return "no connection manager";
+            }
+            ClientInfo[] clients = null;
+            for (int attempt = 0; attempt < 3 && clients == null; attempt++)
+            {
+                try
+                {
+                    IList<ClientInfo> list = cm.Clients.List;
+                    clients = new ClientInfo[list.Count];
+                    list.CopyTo(clients, 0);
+                }
+                catch
+                {
+                    clients = null;
+                }
+            }
+            if (clients == null)
+            {
+                return "client list unreadable";
+            }
+            int conns = 0;
+            int full = 0;
+            int n = 0;
+            for (int i = 0; i < clients.Length; i++)
+            {
+                ClientInfo ci = clients[i];
+                INetConnection[] nc = (ci != null) ? ci.netConnection : null;
+                if (nc == null)
+                {
+                    continue;
+                }
+                n++;
+                for (int k = 0; k < nc.Length; k++)
+                {
+                    INetConnection c = nc[k];
+                    if (c == null)
+                    {
+                        continue;
+                    }
+                    roots.Add(c);
+                    conns++;
+                    NetConnectionAbs a = c as NetConnectionAbs;
+                    if (a != null && a.fullConnection)
+                    {
+                        full++;
+                    }
+                }
+            }
+            return string.Format(Inv, "clients={0} connections={1} full={2}", n, conns, full);
+        }
+
+        private static readonly string[] VortexMapStatics =
+        {
+            "VortexMap.Render.MapRenderService", "VortexMap.Render.BaseMapService", "VortexMap.MapSnapshot", "VortexMap.Meta", "VortexMap.VendingStore"
+        };
+
+        private static string CollectVortexMap(List<object> roots)
+        {
+            Type svc = FindType(VortexMapStatics[0]);
+            if (svc == null)
+            {
+                return "not loaded";
+            }
+            int n = 0;
+            for (int i = 0; i < VortexMapStatics.Length; i++)
+            {
+                Type t = (i == 0) ? svc : FindType(VortexMapStatics[i]);
+                if (t == null)
+                {
+                    continue;
+                }
+                int before = roots.Count;
+                CollectStatics(t, roots);
+                n += roots.Count - before;
+            }
+            return "running=" + (StateReader.StaticMember(svc, "Running") ?? "?") + " pending_chunks=" + (StateReader.StaticMember(svc, "PendingChunks") ?? "?") + " statics=" + n;
+        }
+
+        private static string CollectWeb(List<object> roots)
+        {
+            object web = StateReader.StaticMember(FindType("Webserver.WebServer"), "webInstance");
+            object icons = StateReader.StaticMember(FindType("Webserver.UrlHandlers.ItemIconHandler"), "Instance");
+            if (web != null)
+            {
+                roots.Add(web);
+            }
+            if (icons != null)
+            {
+                roots.Add(icons);
+            }
+            if (web == null && icons == null)
+            {
+                return "web server off";
+            }
+            int count = 0;
+            long bytes = 0L;
+            IDictionary dict = StateReader.Member(icons, "icons") as IDictionary;
+            if (dict != null)
+            {
+                try
+                {
+                    foreach (object v in dict.Values)
+                    {
+                        byte[] b = v as byte[];
+                        if (b != null)
+                        {
+                            count++;
+                            bytes += b.Length;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return string.Format(Inv, "web={0} handlers={1} icons={2} icon_bytes={3:F1}MB", web != null ? "on" : "off",
+                StateReader.Count(StateReader.Member(web, "handlers")), count, bytes / 1048576.0);
         }
 
         private static string CollectStatics(Type t, List<object> roots)

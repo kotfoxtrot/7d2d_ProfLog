@@ -77,7 +77,9 @@ namespace ProfLog
                 + "proflog heap parts budget <ms>  time budget of one part walk, default 5000\n"
                 + "proflog heap census     what a full census does and what it cost last time, runs nothing\n"
                 + "proflog heap census now [owners <k>] [depth <n>]  full census by type, stops every thread for its duration\n"
-                + "proflog heap census top [n]  the n largest types of the last census, default 25";
+                + "proflog heap census top [n]  the n largest types of the last census, default 25\n"
+                + "proflog heap holders    what a holders run does and its last result, runs nothing\n"
+                + "proflog heap holders <type>[,<type>...] [samples <n>] [depth <d>]  who holds the objects of a type, by referrer type path, stops every thread for its duration";
         }
 
         private static bool OnOff(List<string> p, int idx, out bool v)
@@ -355,6 +357,7 @@ namespace ProfLog
             if (b == "")
             {
                 Out("heap: " + HeapNative.State + " | library " + HeapNative.LibraryPath);
+                Out(HeapNative.ResolveLine());
                 Out("parts: every " + HeapParts.EverySec + "s, budget " + HeapParts.BudgetMs + "ms, " + HeapParts.State + ", missing types: " + HeapParts.MissingTypes());
                 Out(HeapParts.SummaryLine());
                 HeapCensusRecord last = HeapCensus.Last;
@@ -466,7 +469,49 @@ namespace ProfLog
                 }
                 return;
             }
-            Out("usage: proflog heap [parts [now|every <sec>|budget <ms>] | census [now [owners <k>] [depth <n>] | top [n]]]");
+            if (b == "holders")
+            {
+                if (p.Count < 3)
+                {
+                    string[] ex = HeapHolders.Explain().Split('\n');
+                    for (int i = 0; i < ex.Length; i++)
+                    {
+                        Out(ex[i]);
+                    }
+                    List<string> last = HeapHolders.Lines(HeapHolders.Last);
+                    for (int i = 0; i < last.Count; i++)
+                    {
+                        Out(last[i]);
+                    }
+                    return;
+                }
+                int s = HeapHolders.Samples;
+                int d = HeapHolders.Depth;
+                for (int i = 3; i + 1 < p.Count; i += 2)
+                {
+                    string key = p[i].ToLowerInvariant();
+                    int v;
+                    if (!int.TryParse(p[i + 1], out v))
+                    {
+                        continue;
+                    }
+                    if (key == "samples")
+                    {
+                        s = Math.Max(16, Math.Min(16384, v));
+                    }
+                    else if (key == "depth")
+                    {
+                        d = Math.Max(1, Math.Min(6, v));
+                    }
+                }
+                List<string> lines = HeapHolders.Run(p[2], s, d);
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    Out(lines[i]);
+                }
+                return;
+            }
+            Out("usage: proflog heap [parts [now|every <sec>|budget <ms>] | census [now [owners <k>] [depth <n>] | top [n]] | holders <type>[,<type>...] [samples <n>] [depth <d>]]");
         }
 
         private static void Out(string s)

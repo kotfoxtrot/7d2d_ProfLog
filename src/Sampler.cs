@@ -502,6 +502,8 @@ namespace ProfLog
             ho.WriteLine("# ProfLog census detail: section=stats one line of timings and totals, big = the largest objects with their referrer chain,");
             ho.WriteLine("# kind = Boehm object kinds (0 pointer-free, 1 normal, 2 uncollectable, others typed/mono kinds), nonobject = blocks whose first word is not a known vtable");
             ho.WriteLine("# chain: 'A <- B' means B holds a reference to A; 'static T' is the static field storage of T; '...' means the depth limit was reached");
+            ho.WriteLine("# holders sections come from 'proflog heap holders', census = holders run number: holders_total one row per target type (count, bytes, referrers = samples, chain = bytes per sample unit),");
+            ho.WriteLine("# holders one row per referrer path, rank = level, count and bytes estimated from a byte-weighted sample of the target objects, referrers = samples on that path");
             ho.WriteLine("ts\tuptime_s\tcensus\tsection\trank\tname\tcount\tbytes\treferrers\tchain");
         }
 
@@ -571,6 +573,7 @@ namespace ProfLog
                         WriteRssRows(ts, up);
                     }
                     HeapCensus.Drain(c => WriteHeapCensus(c, total.Elapsed.TotalSeconds));
+                    HeapHolders.Drain(h => WriteHeapHolders(h, total.Elapsed.TotalSeconds));
                     if (HeapParts.Due())
                     {
                         HeapPartsRun hr = HeapParts.Run();
@@ -1164,6 +1167,11 @@ namespace ProfLog
                 string pre = ts + "\t" + uptime.ToString("F1", Inv) + "\t" + r.Run + "\t";
                 string walkDetail = string.Format(Inv, "visited={0} peak_stack={1} sections={2} map={3:F1}MB types={4} refreshed={5} gather={6:F0}ms",
                     r.Stats.Visited, r.Stats.PeakStack, r.Stats.Sections, r.Stats.VisitedMapBytes / 1048576.0, r.Stats.TypesTotal, r.Stats.Refreshed, r.GatherMs);
+                if (r.Resolve != null)
+                {
+                    walkDetail += string.Format(Inv, " resolved={0} resolve_ms={1:F1} resolve_tries={2} resolved_total={3}",
+                        r.Resolve.OpResolved, r.Resolve.OpUs / 1000.0, r.Resolve.OpAttempts, r.Resolve.ResolvedTotal);
+                }
                 w.WriteLine(pre + "*sum\t0\t0\t" + r.Stats.Visited + "\t" + sum + "\t0\t0\t0\t" + r.WallMs.ToString("F1", Inv) + "\t" + stopMs + "\t" + walkDetail + "\t");
                 w.WriteLine(pre + "*used\t0\t0\t0\t" + r.UsedBytes + "\t0\t0\t0\t0\t" + stopMs + "\t\t");
                 w.WriteLine(pre + "*other\t0\t0\t0\t" + (r.UsedBytes - sum) + "\t0\t0\t0\t0\t" + stopMs + "\t\t");
@@ -1211,7 +1219,9 @@ namespace ProfLog
                 o.WriteLine(pre + "stats\t0\t" + Clean(string.Format(Inv,
                     "gc_ms={0:F1} stop_ms={1:F1} types_ms={2:F1} walk_ms={3:F1} owners_ms={4:F1} names_ms={5:F1} heap={6} free={7} types={8}/{9} retries={10} nonobject_distinct={11} nonobject_overflow={12} type_overflow={13} gc_no={14}",
                     s.GcUs / 1000.0, s.StopUs / 1000.0, s.RefreshUs / 1000.0, s.EnumUs / 1000.0, s.OwnersUs / 1000.0, s.NamesUs / 1000.0, s.HeapBytes, s.FreeBytes,
-                    s.TypesSeen, s.TypesTotal, s.Retries, s.UnknownDistinct, s.UnknownOverflow, s.TypeOverflow, s.GcNoAfter))
+                    s.TypesSeen, s.TypesTotal, s.Retries, s.UnknownDistinct, s.UnknownOverflow, s.TypeOverflow, s.GcNoAfter)
+                    + (r.Resolve != null ? string.Format(Inv, " resolved={0} resolve_ms={1:F1} resolve_tries={2} resolved_total={3}",
+                        r.Resolve.OpResolved, r.Resolve.OpUs / 1000.0, r.Resolve.OpAttempts, r.Resolve.ResolvedTotal) : ""))
                     + "\t" + s.Objects + "\t" + s.Bytes + "\t\t");
                 for (int i = 0; i < r.Big.Count; i++)
                 {
@@ -1227,6 +1237,34 @@ namespace ProfLog
                 {
                     HeapUnknownRow u = r.Unknown[i];
                     o.WriteLine(pre + "nonobject\t" + u.Kind + "\t0x" + u.Key.ToString("x", Inv) + "\t" + u.Count + "\t" + u.Bytes + "\t\t");
+                }
+            }
+        }
+
+        private static void WriteHeapHolders(HeapHoldersRecord h, double upNow)
+        {
+            StreamWriter o = W("heapobj");
+            if (o == null || h == null)
+            {
+                return;
+            }
+            string pre = TicksTime(h.Ticks) + "\t" + UptimeAt(h.Ticks, upNow).ToString("F1", Inv) + "\t" + h.Number + "\t";
+            HeapHoldersResult r = h.Result;
+            lock (o)
+            {
+                o.WriteLine(pre + "holders_stats\t" + h.Depth + "\t" + Clean(HeapHolders.StatsLine(h)) + "\t" + h.Samples + "\t0\t\t");
+                for (int i = 0; i < r.Totals.Count; i++)
+                {
+                    HeapHolderTotal t = r.Totals[i];
+                    o.WriteLine(pre + "holders_total\t" + t.Target + "\t" + Clean(t.Type) + "\t" + t.Count + "\t" + t.Bytes + "\t" + t.Samples + "\tstep=" + t.Step);
+                }
+                for (int i = 0; i < r.Rows.Count; i++)
+                {
+                    HeapHolderRow row = r.Rows[i];
+                    string type = row.Target >= 0 && row.Target < r.Totals.Count ? r.Totals[row.Target].Type : "?";
+                    int cut = row.Path.LastIndexOf(" <- ", StringComparison.Ordinal);
+                    string open = HeapHolders.Open(row.Kind, row.Level, h.Depth, cut >= 0 ? row.Path.Substring(cut + 4) : row.Path) ? " <- ..." : "";
+                    o.WriteLine(pre + "holders\t" + row.Level + "\t" + Clean(type) + "\t" + ((long)Math.Round(row.Count)).ToString(Inv) + "\t" + row.Bytes + "\t" + row.Samples + "\t" + Clean(row.Path + open));
                 }
             }
         }

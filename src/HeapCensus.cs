@@ -90,6 +90,10 @@ namespace ProfLog
                 "census #{0}: {1} objects {2:F0}MB in {3} types, non-object {4:F0}MB, heap {5:F0}MB free {6:F0}MB | collection {7:F0}ms, stopped {8:F0}ms (types {9:F0}ms, walk {10:F0}ms, owners {11:F0}ms), names {12:F0}ms, retries {13}",
                 rec.Number, s.Objects, s.Bytes / 1048576.0, s.TypesSeen, s.UnknownBytes / 1048576.0, s.HeapBytes / 1048576.0, s.FreeBytes / 1048576.0,
                 s.GcUs / 1000.0, s.StopUs / 1000.0, s.RefreshUs / 1000.0, s.EnumUs / 1000.0, s.OwnersUs / 1000.0, s.NamesUs / 1000.0, s.Retries);
+            if (r.Resolve != null)
+            {
+                head += " | " + r.Resolve.Short();
+            }
             o.Add(head);
             Sampler.Say("heap " + head);
             List<string> top = TopLines(rec, 15);

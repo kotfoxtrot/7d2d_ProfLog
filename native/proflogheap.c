@@ -1,14 +1,18 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
+#include <unistd.h>
 
 #define PH_API __attribute__((visibility("default")))
-#define PH_VERSION 1
+#define PH_VERSION 3
 #define PH_MAX_ANCHORS 64
 #define PH_MAX_KINDS 64
 #define PH_MAX_BIG 256
@@ -341,6 +345,288 @@ static void refresh_stopped(void)
     last_refresh_ns = now_ns();
 }
 
+#define PH_VR_NEG (1u << 18)
+#define PH_VR_BUDGET 200000
+#define PH_VR_CLEAR_OPS 16
+#define PH_VR_SAMPLES 64
+
+static uintptr_t vr_neg[PH_VR_NEG];
+static size_t vr_neg_n;
+static int vr_state;
+static int vr_dom_slot = -1;
+static int vr_ri_off = -1;
+static int vr_ri_slot = -1;
+static pid_t vr_pid;
+static int64_t vr_ops;
+static int64_t vr_resolved_total;
+static int64_t vr_attempts_total;
+static int64_t vr_op_resolved;
+static int64_t vr_op_attempts;
+static int64_t vr_op_ns;
+static int64_t vr_op_budget_hits;
+static int64_t vr_neg_overflow;
+static int64_t vr_check_ok;
+static int64_t vr_check_bad;
+static char vr_note[192] = "not calibrated yet";
+
+static int safe_read(uintptr_t addr, void *buf, size_t n)
+{
+    struct iovec l;
+    struct iovec r;
+    l.iov_base = buf;
+    l.iov_len = n;
+    r.iov_base = (void *)addr;
+    r.iov_len = n;
+    return process_vm_readv(vr_pid, &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+
+static inline int plausible(uintptr_t p)
+{
+    return p >= 65536 && (p & 7) == 0 && p < ((uintptr_t)1 << 47);
+}
+
+static uintptr_t vr_chain(uintptr_t v)
+{
+    uintptr_t w[8];
+    if (!safe_read(v, w, (size_t)(vr_dom_slot + 1) * sizeof(uintptr_t))) {
+        return 0;
+    }
+    if (w[vr_dom_slot] != (uintptr_t)refresh_domain || !plausible(w[0])) {
+        return 0;
+    }
+    uintptr_t ri = 0;
+    if (!safe_read(w[0] + (uintptr_t)vr_ri_off, &ri, sizeof ri) || !plausible(ri)) {
+        return 0;
+    }
+    uintptr_t back = 0;
+    if (!safe_read(ri + (uintptr_t)vr_ri_slot * sizeof(uintptr_t), &back, sizeof back) || back != v) {
+        return 0;
+    }
+    return w[0];
+}
+
+static void vr_off(const char *why)
+{
+    vr_state = -1;
+    snprintf(vr_note, sizeof vr_note, "off: %s", why);
+}
+
+static void vr_calibrate(void)
+{
+    if (vr_state != 0 || ntypes < PH_VR_SAMPLES * 2 || !refresh_domain) {
+        return;
+    }
+    vr_pid = getpid();
+    uintptr_t probe = (uintptr_t)0x5a5a5a5a5a5a5a5aULL;
+    uintptr_t got = 0;
+    if (!safe_read((uintptr_t)&probe, &got, sizeof got) || got != probe) {
+        char b[96];
+        snprintf(b, sizeof b, "process_vm_readv on self failed, errno %d", errno);
+        vr_off(b);
+        return;
+    }
+    uintptr_t dom = (uintptr_t)refresh_domain;
+    int32_t stride = ntypes / PH_VR_SAMPLES;
+    if (stride < 1) {
+        stride = 1;
+    }
+    for (int j = 1; j < 8 && vr_dom_slot < 0; j++) {
+        int ok = 0;
+        int bad = 0;
+        for (int32_t i = 0; i < ntypes && ok + bad < PH_VR_SAMPLES; i += stride) {
+            uintptr_t w[8];
+            if (!safe_read(types[i].vt, w, sizeof w) || w[0] != (uintptr_t)types[i].klass || w[j] != dom) {
+                bad++;
+                continue;
+            }
+            ok++;
+        }
+        if (ok >= PH_VR_SAMPLES - 4 && bad <= 2) {
+            vr_dom_slot = j;
+        }
+    }
+    if (vr_dom_slot < 0) {
+        vr_off("vtable layout not recognised: no domain slot");
+        return;
+    }
+    for (int off = 8; off < 1024 && vr_ri_off < 0; off += 8) {
+        int ok = 0;
+        int bad = 0;
+        int slot = -1;
+        for (int32_t i = 0; i < ntypes && ok + bad < PH_VR_SAMPLES && bad <= 4; i += stride) {
+            uintptr_t ri = 0;
+            uintptr_t w[4];
+            if (!safe_read((uintptr_t)types[i].klass + (uintptr_t)off, &ri, sizeof ri) || !plausible(ri) || !safe_read(ri, w, sizeof w)) {
+                bad++;
+                continue;
+            }
+            int s = -1;
+            for (int k = 1; k < 4; k++) {
+                if (w[k] == types[i].vt) {
+                    s = k;
+                    break;
+                }
+            }
+            if (s < 0 || (slot >= 0 && s != slot)) {
+                bad++;
+                continue;
+            }
+            slot = s;
+            ok++;
+        }
+        if (ok >= PH_VR_SAMPLES - 4 && bad <= 2) {
+            vr_ri_off = off;
+            vr_ri_slot = slot;
+        }
+    }
+    if (vr_ri_off < 0) {
+        vr_dom_slot = -1;
+        vr_off("class layout not recognised: no runtime info field");
+        return;
+    }
+    vr_check_ok = 0;
+    vr_check_bad = 0;
+    for (int32_t i = 0; i < ntypes; i++) {
+        if (vr_chain(types[i].vt) == (uintptr_t)types[i].klass) {
+            vr_check_ok++;
+        } else {
+            vr_check_bad++;
+        }
+    }
+    if (vr_check_bad * 100 > vr_check_ok) {
+        char b[128];
+        snprintf(b, sizeof b, "chain check failed on %lld of %lld known vtables", (long long)vr_check_bad, (long long)(vr_check_ok + vr_check_bad));
+        vr_dom_slot = -1;
+        vr_ri_off = -1;
+        vr_off(b);
+        return;
+    }
+    vr_state = 1;
+    snprintf(vr_note, sizeof vr_note, "on: domain at vtable word %d, runtime info at class +%d word %d, %lld of %lld known vtables verified",
+             vr_dom_slot, vr_ri_off, vr_ri_slot, (long long)vr_check_ok, (long long)(vr_check_ok + vr_check_bad));
+}
+
+static int vr_neg_has(uintptr_t k)
+{
+    size_t m = PH_VR_NEG - 1;
+    size_t h = mix(k) & m;
+    for (;;) {
+        uintptr_t c = vr_neg[h];
+        if (c == k) {
+            return 1;
+        }
+        if (c == 0) {
+            return 0;
+        }
+        h = (h + 1) & m;
+    }
+}
+
+static void vr_neg_add(uintptr_t k)
+{
+    if (vr_neg_n * 10 >= (size_t)PH_VR_NEG * 7) {
+        vr_neg_overflow++;
+        return;
+    }
+    size_t m = PH_VR_NEG - 1;
+    size_t h = mix(k) & m;
+    while (vr_neg[h] != 0) {
+        if (vr_neg[h] == k) {
+            return;
+        }
+        h = (h + 1) & m;
+    }
+    vr_neg[h] = k;
+    vr_neg_n++;
+}
+
+static int32_t vr_register(uintptr_t vt, void *klass)
+{
+    if (ntypes >= captypes || (size_t)(ntypes + 1) * 2 > vcap) {
+        type_overflow++;
+        return -1;
+    }
+    ph_type *t = &types[ntypes];
+    t->klass = klass;
+    t->vt = vt;
+    t->mask = 0;
+    t->mask_done = 0;
+    t->name = NULL;
+    t->image = NULL;
+    vt_put_nogrow(vt, ntypes);
+    return ntypes++;
+}
+
+static int32_t vt_resolve(uintptr_t v)
+{
+    if (!plausible(v) || vr_neg_has(v)) {
+        return -1;
+    }
+    if (vr_op_attempts >= PH_VR_BUDGET) {
+        vr_op_budget_hits++;
+        return -1;
+    }
+    int64_t t0 = now_ns();
+    vr_op_attempts++;
+    vr_attempts_total++;
+    int32_t idx = -1;
+    if (gc_base((void *)v) == NULL) {
+        uintptr_t k = vr_chain(v);
+        if (k != 0) {
+            idx = vr_register(v, (void *)k);
+        }
+    }
+    if (idx < 0) {
+        vr_neg_add(v);
+    } else {
+        vr_op_resolved++;
+        vr_resolved_total++;
+    }
+    vr_op_ns += now_ns() - t0;
+    return idx;
+}
+
+static inline int32_t vt_lookup(uintptr_t v)
+{
+    int32_t i = vt_find(v);
+    if (i >= 0 || vr_state != 1) {
+        return i;
+    }
+    return vt_resolve(v);
+}
+
+static void vr_prepare(void)
+{
+    vr_op_resolved = 0;
+    vr_op_attempts = 0;
+    vr_op_ns = 0;
+    vr_op_budget_hits = 0;
+    if (vr_state == 0) {
+        vr_calibrate();
+    }
+    vr_ops++;
+    if (vr_neg_n * 10 >= (size_t)PH_VR_NEG * 7 || vr_ops % PH_VR_CLEAR_OPS == 0) {
+        memset(vr_neg, 0, sizeof(vr_neg));
+        vr_neg_n = 0;
+    }
+}
+
+PH_API int ph_vtres(int64_t *out, int32_t n)
+{
+    int64_t v[14] = { vr_state, vr_dom_slot, vr_ri_off, vr_ri_slot, vr_resolved_total, vr_attempts_total, vr_op_resolved,
+                      vr_op_attempts, vr_op_ns / 1000, vr_op_budget_hits, (int64_t)vr_neg_n, vr_neg_overflow, vr_check_ok, vr_check_bad };
+    int32_t k = 0;
+    for (; out && k < n && k < 14; k++) {
+        out[k] = v[k];
+    }
+    return 14;
+}
+
+PH_API const char *ph_vtres_note(void)
+{
+    return vr_note;
+}
+
 static void ensure_name(int32_t idx)
 {
     if (idx < 0 || idx >= ntypes) {
@@ -461,6 +747,9 @@ PH_API int ph_types_refresh(int64_t *stop_us)
     }
     int64_t r = 0;
     int ok = stop_world_refresh(stop_us, &r);
+    if (ok && vr_state == 0) {
+        vr_calibrate();
+    }
     pthread_mutex_unlock(&gate);
     return ok ? ntypes : -3;
 }
@@ -585,7 +874,7 @@ static void census_cb(void *obj, size_t sz, void *ud)
     kind_bytes[ki] += (int64_t)sz;
     cstats.objects++;
     cstats.bytes += (int64_t)sz;
-    int32_t idx = vt_find(vt);
+    int32_t idx = vt_lookup(vt);
     if (idx >= 0 && idx < ccap) {
         ccount[idx]++;
         cbytes[idx] += (int64_t)sz;
@@ -646,7 +935,7 @@ static void owners_cb(void *obj, size_t sz, void *ud)
     uintptr_t o = (uintptr_t)obj;
     uintptr_t lo = tset_lo;
     uintptr_t span = tset_hi - tset_lo;
-    int32_t self_t = vt_find((*(uintptr_t *)obj) & ~(uintptr_t)7);
+    int32_t self_t = vt_lookup((*(uintptr_t *)obj) & ~(uintptr_t)7);
     uintptr_t *p = (uintptr_t *)(o + (self_t >= 0 ? 16 : 0));
     uintptr_t *end = (uintptr_t *)(o + sz);
     for (; p < end; p++) {
@@ -743,6 +1032,7 @@ PH_API int ph_census(int32_t top_k, int32_t depth, ph_census_stats *out, ph_row_
     }
     int rc = 0;
     memset(&cstats, 0, sizeof(cstats));
+    vr_prepare();
     if (((f_int)fn[F_GC_IS_DISABLED])()) {
         set_error("collector is disabled, census needs a full collection");
         rc = -3;
@@ -1320,6 +1610,7 @@ PH_API int ph_walk(void **roots, const int32_t *starts, int32_t nparts, const ui
     memset(&st, 0, sizeof(st));
     int disabled = 0;
 
+    vr_prepare();
     int64_t tn = now_ns();
     int due = (ntypes == 0 || refresh_sec <= 0 || (tn - last_refresh_ns) / 1000000000LL >= refresh_sec);
     if ((due && !ensure_capacity(ntypes + PH_TYPE_SLACK)) || !vis_prepare(&vis)) {
@@ -1339,6 +1630,9 @@ PH_API int ph_walk(void **roots, const int32_t *starts, int32_t nparts, const ui
         int64_t d = now_ns();
         ((f_void)fn[F_START_WORLD])();
         int64_t e = now_ns();
+        if (vr_state == 0) {
+            vr_calibrate();
+        }
         wstats.refresh_us = due ? (c - b) / 1000 : 0;
         wstats.sections_us = (d - c) / 1000;
         wstats.refresh_stop_us = (e - a) / 1000;
@@ -1391,7 +1685,7 @@ PH_API int ph_walk(void **roots, const int32_t *starts, int32_t nparts, const ui
                 continue;
             }
             uintptr_t vt = (*(uintptr_t *)o) & ~(uintptr_t)7;
-            int32_t idx = vt_find(vt);
+            int32_t idx = vt_lookup(vt);
             if (idx < 0) {
                 ps->unknown++;
                 vis_add(&vis, o);
@@ -1530,4 +1824,615 @@ static int emit_top(ph_top_cb cb)
         }
     }
     return n;
+}
+
+#define PH_HOLD_MAX_TARGETS 8
+#define PH_HOLD_MAX_SAMPLES 32768
+#define PH_HOLD_HASH (1u << 17)
+#define PH_HOLD_MAX_NODES 262144
+#define PH_HOLD_NODE_HASH (1u << 19)
+#define PH_HOLD_INITIAL_STEP 4096
+
+enum { HK_ROOT, HK_TYPED, HK_BLOCK, HK_NONE };
+
+typedef struct {
+    int64_t gc_us;
+    int64_t stop_us;
+    int64_t refresh_us;
+    int64_t pick_us;
+    int64_t scan_us;
+    int64_t names_us;
+    int64_t retries;
+    int64_t levels;
+    int64_t nodes;
+    int64_t node_overflow;
+    int64_t sample_overflow;
+    int64_t thinned;
+    int64_t gc_no_before;
+    int64_t gc_no_after;
+} ph_holders_stats;
+
+typedef struct {
+    uintptr_t addr;
+    int64_t size;
+    int64_t k0;
+    int64_t m;
+} ph_hsample;
+
+typedef struct {
+    uintptr_t addr;
+    uintptr_t from;
+    uintptr_t holder;
+    uintptr_t holder_first;
+    int64_t holder_size;
+    int32_t node;
+    int32_t holder_tidx;
+    int32_t holder_kind;
+    int32_t holder_rank;
+    int64_t units;
+    int64_t samples;
+    double cnt;
+} ph_hentry;
+
+typedef struct {
+    uintptr_t key;
+    uintptr_t bfirst;
+    int64_t bsize;
+    int32_t parent;
+    int32_t bkind;
+    int8_t kind;
+    int8_t level;
+    int8_t target;
+    int64_t units;
+    int64_t samples;
+    double cnt;
+} ph_hnode;
+
+typedef void (*ph_hold_total_cb)(int32_t, const char *, int64_t, int64_t, int64_t, int64_t);
+typedef void (*ph_hold_row_cb)(int32_t, int32_t, int32_t, int64_t, int64_t, double, const char *);
+
+static uintptr_t hold_vt[PH_HOLD_MAX_TARGETS];
+static int32_t hold_n;
+static int32_t hold_cap;
+static int64_t hold_count[PH_HOLD_MAX_TARGETS];
+static int64_t hold_bytes[PH_HOLD_MAX_TARGETS];
+static int64_t hold_acc[PH_HOLD_MAX_TARGETS];
+static int64_t hold_step[PH_HOLD_MAX_TARGETS];
+static int32_t hold_ns[PH_HOLD_MAX_TARGETS];
+static ph_hsample hold_samp[PH_HOLD_MAX_SAMPLES];
+static ph_hentry hold_a[PH_HOLD_MAX_SAMPLES];
+static ph_hentry hold_b[PH_HOLD_MAX_SAMPLES];
+static ph_hentry *hold_cur;
+static int32_t hold_ncur;
+static uintptr_t hold_hkeys[PH_HOLD_HASH];
+static int32_t hold_hvals[PH_HOLD_HASH];
+static uintptr_t hold_lo;
+static uintptr_t hold_hi;
+static ph_hnode hold_nodes[PH_HOLD_MAX_NODES];
+static int32_t hold_nnodes;
+static int32_t hold_nhash[PH_HOLD_NODE_HASH];
+static ph_holders_stats hstats;
+
+static void hold_thin(int32_t t)
+{
+    ph_hsample *b = &hold_samp[(size_t)t * (size_t)hold_cap];
+    int32_t n = hold_ns[t];
+    int32_t w = 0;
+    for (int32_t i = 0; i < n; i++) {
+        int64_t k0 = b[i].k0;
+        int64_t k1 = k0 + b[i].m - 1;
+        int64_t e0 = k0 + (k0 & 1);
+        if (e0 > k1) {
+            continue;
+        }
+        b[w].addr = b[i].addr;
+        b[w].size = b[i].size;
+        b[w].k0 = e0 / 2;
+        b[w].m = (k1 - e0) / 2 + 1;
+        w++;
+    }
+    hold_ns[t] = w;
+    hold_step[t] *= 2;
+    hstats.thinned++;
+}
+
+static void hold_pick_cb(void *obj, size_t sz, void *ud)
+{
+    (void)ud;
+    uintptr_t vt = (*(uintptr_t *)obj) & ~(uintptr_t)7;
+    int32_t t = -1;
+    for (int32_t i = 0; i < hold_n; i++) {
+        if (hold_vt[i] == vt) {
+            t = i;
+            break;
+        }
+    }
+    if (t < 0) {
+        return;
+    }
+    int64_t s = (int64_t)sz;
+    hold_count[t]++;
+    hold_bytes[t] += s;
+    int64_t start = hold_acc[t];
+    int64_t end = start + s;
+    hold_acc[t] = end;
+    for (int guard = 0; hold_ns[t] >= hold_cap && guard < 32; guard++) {
+        hold_thin(t);
+    }
+    if (hold_ns[t] >= hold_cap) {
+        hstats.sample_overflow++;
+        return;
+    }
+    int64_t st = hold_step[t];
+    int64_t k0 = (start + st - 1) / st;
+    int64_t k1 = (end + st - 1) / st - 1;
+    if (k1 < k0) {
+        return;
+    }
+    ph_hsample *e = &hold_samp[(size_t)t * (size_t)hold_cap + (size_t)hold_ns[t]];
+    e->addr = (uintptr_t)obj;
+    e->size = s;
+    e->k0 = k0;
+    e->m = k1 - k0 + 1;
+    hold_ns[t]++;
+}
+
+static inline int hold_less(const ph_hentry *a, const ph_hentry *b)
+{
+    if (a->addr != b->addr) {
+        return a->addr < b->addr;
+    }
+    return a->node < b->node;
+}
+
+static void hold_sift(ph_hentry *v, int32_t start, int32_t n)
+{
+    int32_t root = start;
+    for (;;) {
+        int32_t c = 2 * root + 1;
+        if (c >= n) {
+            return;
+        }
+        if (c + 1 < n && hold_less(&v[c], &v[c + 1])) {
+            c++;
+        }
+        if (!hold_less(&v[root], &v[c])) {
+            return;
+        }
+        ph_hentry tmp = v[root];
+        v[root] = v[c];
+        v[c] = tmp;
+        root = c;
+    }
+}
+
+static void hold_sort(ph_hentry *v, int32_t n)
+{
+    for (int32_t i = n / 2 - 1; i >= 0; i--) {
+        hold_sift(v, i, n);
+    }
+    for (int32_t end = n - 1; end > 0; end--) {
+        ph_hentry tmp = v[0];
+        v[0] = v[end];
+        v[end] = tmp;
+        hold_sift(v, 0, end);
+    }
+}
+
+static int32_t hold_merge(ph_hentry *v, int32_t n)
+{
+    if (n <= 1) {
+        return n;
+    }
+    hold_sort(v, n);
+    int32_t w = 0;
+    for (int32_t i = 1; i < n; i++) {
+        if (v[i].addr == v[w].addr && v[i].node == v[w].node) {
+            v[w].units += v[i].units;
+            v[w].samples += v[i].samples;
+            v[w].cnt += v[i].cnt;
+            continue;
+        }
+        v[++w] = v[i];
+    }
+    return w + 1;
+}
+
+static void hold_hash_build(void)
+{
+    memset(hold_hkeys, 0, sizeof(hold_hkeys));
+    hold_lo = UINTPTR_MAX;
+    hold_hi = 0;
+    size_t m = PH_HOLD_HASH - 1;
+    for (int32_t i = 0; i < hold_ncur; i++) {
+        uintptr_t a = hold_cur[i].addr;
+        if (i > 0 && hold_cur[i - 1].addr == a) {
+            continue;
+        }
+        size_t h = mix(a) & m;
+        while (hold_hkeys[h] != 0) {
+            h = (h + 1) & m;
+        }
+        hold_hkeys[h] = a;
+        hold_hvals[h] = i;
+        if (a < hold_lo) {
+            hold_lo = a;
+        }
+        if (a > hold_hi) {
+            hold_hi = a;
+        }
+    }
+}
+
+static inline int32_t hold_hfind(uintptr_t a)
+{
+    size_t m = PH_HOLD_HASH - 1;
+    size_t h = mix(a) & m;
+    for (;;) {
+        uintptr_t k = hold_hkeys[h];
+        if (k == a) {
+            return hold_hvals[h];
+        }
+        if (k == 0) {
+            return -1;
+        }
+        h = (h + 1) & m;
+    }
+}
+
+static int hold_points_to(uintptr_t obj, uintptr_t target)
+{
+    size_t sz = 0;
+    int kind = gc_kind((void *)obj, &sz);
+    if (kind == 0 || sz > 65536) {
+        return 0;
+    }
+    int typed = vt_find((*(uintptr_t *)obj) & ~(uintptr_t)7) >= 0;
+    uintptr_t *p = (uintptr_t *)(obj + (typed ? 16 : 0));
+    uintptr_t *end = (uintptr_t *)(obj + sz);
+    for (; p < end; p++) {
+        if (*p == target) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hold_scan_cb(void *obj, size_t sz, void *ud)
+{
+    (void)ud;
+    int kind = gc_kind(obj, NULL);
+    if (kind == 0) {
+        return;
+    }
+    uintptr_t o = (uintptr_t)obj;
+    uintptr_t lo = hold_lo;
+    uintptr_t span = hold_hi - hold_lo;
+    int32_t self_t = vt_lookup((*(uintptr_t *)obj) & ~(uintptr_t)7);
+    uintptr_t *p = (uintptr_t *)(o + (self_t >= 0 ? 16 : 0));
+    uintptr_t *end = (uintptr_t *)(o + sz);
+    for (; p < end; p++) {
+        uintptr_t w = *p;
+        if (w - lo > span) {
+            continue;
+        }
+        int32_t i = hold_hfind(w);
+        if (i < 0 || w == o) {
+            continue;
+        }
+        for (; i < hold_ncur && hold_cur[i].addr == w; i++) {
+            ph_hentry *e = &hold_cur[i];
+            if (o == e->from || e->holder_rank >= 3) {
+                continue;
+            }
+            int rank = self_t >= 0 ? 2 : 0;
+            if (e->holder != 0 && rank + 1 <= e->holder_rank) {
+                continue;
+            }
+            if (!hold_points_to(e->addr, o)) {
+                rank++;
+            }
+            if (e->holder == 0 || rank > e->holder_rank) {
+                e->holder_rank = rank;
+                e->holder = o;
+                e->holder_tidx = self_t;
+                e->holder_kind = kind;
+                e->holder_size = (int64_t)sz;
+                e->holder_first = (*(uintptr_t *)obj) & ~(uintptr_t)7;
+                if (self_t < 0 && e->holder_first != 0 && gc_base((void *)e->holder_first) == (void *)e->holder_first) {
+                    e->holder_first = 1;
+                }
+            }
+        }
+    }
+}
+
+static int32_t hold_child(int32_t parent, int8_t kind, uintptr_t key)
+{
+    size_t m = PH_HOLD_NODE_HASH - 1;
+    size_t h = mix(((uintptr_t)(uint32_t)parent * 0x9e3779b97f4a7c15ULL) ^ key ^ ((uintptr_t)kind << 56)) & m;
+    for (;;) {
+        int32_t v = hold_nhash[h];
+        if (v == 0) {
+            break;
+        }
+        ph_hnode *nd = &hold_nodes[v - 1];
+        if (nd->parent == parent && nd->kind == kind && nd->key == key) {
+            return v - 1;
+        }
+        h = (h + 1) & m;
+    }
+    if (hold_nnodes >= PH_HOLD_MAX_NODES || (size_t)hold_nnodes * 2 >= PH_HOLD_NODE_HASH) {
+        return -1;
+    }
+    int32_t idx = hold_nnodes++;
+    ph_hnode *nd = &hold_nodes[idx];
+    memset(nd, 0, sizeof(*nd));
+    nd->key = key;
+    nd->parent = parent;
+    nd->kind = kind;
+    nd->level = (int8_t)(hold_nodes[parent].level + 1);
+    nd->target = hold_nodes[parent].target;
+    hold_nhash[h] = idx + 1;
+    return idx;
+}
+
+static void hold_label(const ph_hnode *nd, char *buf, size_t cap)
+{
+    if (nd->kind == HK_TYPED || nd->kind == HK_ROOT) {
+        snprintf(buf, cap, "%s", type_name((int32_t)nd->key));
+    } else if (nd->kind == HK_BLOCK) {
+        int32_t si = static_find(nd->key);
+        if (si >= 0) {
+            snprintf(buf, cap, "static %s", type_name(si));
+        } else {
+            int64_t b = 16;
+            while (b < nd->bsize && b < ((int64_t)1 << 40)) {
+                b <<= 1;
+            }
+            if (nd->bfirst == 1) {
+                snprintf(buf, cap, "unmanaged block kind=%d <=%lldB of references", nd->bkind, (long long)b);
+            } else {
+                snprintf(buf, cap, "unmanaged block kind=%d <=%lldB first=0x%llx", nd->bkind, (long long)b, (unsigned long long)nd->bfirst);
+            }
+        }
+    } else {
+        snprintf(buf, cap, "(no heap referrer)");
+    }
+}
+
+PH_API int ph_holders(void **monotypes, int32_t n, int32_t samples, int32_t depth, ph_holders_stats *out,
+                      ph_hold_total_cb totals, ph_hold_row_cb rows)
+{
+    if (!ready) {
+        set_error("not initialised");
+        return -1;
+    }
+    if (n <= 0 || n > PH_HOLD_MAX_TARGETS) {
+        set_error("between 1 and 8 target types");
+        return -6;
+    }
+    if (pthread_mutex_trylock(&gate) != 0) {
+        set_error("busy");
+        return -2;
+    }
+    int rc = 0;
+    memset(&hstats, 0, sizeof(hstats));
+    vr_prepare();
+    if (((f_int)fn[F_GC_IS_DISABLED])()) {
+        set_error("collector is disabled, holders needs a full collection");
+        rc = -3;
+        goto done;
+    }
+    if (!ensure_capacity(ntypes + PH_TYPE_SLACK)) {
+        rc = -4;
+        goto done;
+    }
+    if (depth < 1) {
+        depth = 1;
+    }
+    if (depth > PH_MAX_DEPTH) {
+        depth = PH_MAX_DEPTH;
+    }
+    int32_t per = PH_HOLD_MAX_SAMPLES / n;
+    if (samples < 16) {
+        samples = 16;
+    }
+    hold_cap = samples * 2 < per ? samples * 2 : per;
+    hold_n = n;
+    void *domain = ((f_ptr0)fn[F_ROOT_DOMAIN])();
+    for (int32_t i = 0; i < n; i++) {
+        void *k = monotypes[i] ? ((f_ptr1)fn[F_CLASS_FROM_TYPE])(monotypes[i]) : NULL;
+        void *vt = k ? ((f_ptr2)fn[F_CLASS_TRY_VTABLE])(domain, k) : NULL;
+        if (!vt) {
+            char b[96];
+            snprintf(b, sizeof b, "target %d has no vtable, the type has no instances", i);
+            set_error(b);
+            rc = -7;
+            goto done;
+        }
+        hold_vt[i] = (uintptr_t)vt;
+    }
+    memset(hold_nhash, 0, sizeof(hold_nhash));
+    hold_nnodes = 0;
+    static_build();
+
+    rc = -5;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        for (int32_t i = 0; i < n; i++) {
+            hold_count[i] = 0;
+            hold_bytes[i] = 0;
+            hold_acc[i] = 0;
+            hold_step[i] = PH_HOLD_INITIAL_STEP;
+            hold_ns[i] = 0;
+        }
+        int64_t t0 = now_ns();
+        ((f_void)fn[F_GC_GCOLLECT])();
+        int64_t t1 = now_ns();
+        hstats.gc_us += (t1 - t0) / 1000;
+        hstats.gc_no_before = (int64_t)((f_word)fn[F_GC_GC_NO])();
+        ((f_void)fn[F_STOP_WORLD])();
+        int64_t t2 = now_ns();
+        if (((f_int)fn[F_GC_IN_PROGRESS])()) {
+            ((f_void)fn[F_START_WORLD])();
+            hstats.stop_us += (now_ns() - t2) / 1000;
+            hstats.retries++;
+            continue;
+        }
+        refresh_stopped();
+        int64_t t3 = now_ns();
+        hstats.refresh_us = (t3 - t2) / 1000;
+        ((f_enum)fn[F_GC_ENUM_INNER])(hold_pick_cb, NULL);
+        int64_t t4 = now_ns();
+        hstats.pick_us = (t4 - t3) / 1000;
+
+        hold_nnodes = 0;
+        for (int32_t i = 0; i < n; i++) {
+            ph_hnode *r = &hold_nodes[hold_nnodes++];
+            memset(r, 0, sizeof(*r));
+            r->key = (uintptr_t)(intptr_t)vt_find(hold_vt[i]);
+            r->parent = -1;
+            r->kind = HK_ROOT;
+            r->level = 0;
+            r->target = (int8_t)i;
+        }
+        hold_cur = hold_a;
+        ph_hentry *nxt = hold_b;
+        hold_ncur = 0;
+        for (int32_t t = 0; t < n; t++) {
+            ph_hsample *b = &hold_samp[(size_t)t * (size_t)hold_cap];
+            for (int32_t i = 0; i < hold_ns[t]; i++) {
+                ph_hentry *e = &hold_cur[hold_ncur++];
+                memset(e, 0, sizeof(*e));
+                e->addr = b[i].addr;
+                e->node = t;
+                e->holder_tidx = -1;
+                e->units = b[i].m;
+                e->samples = 1;
+                e->cnt = (double)b[i].m * (double)hold_step[t] / (double)(b[i].size > 0 ? b[i].size : 1);
+                hold_nodes[t].units += e->units;
+                hold_nodes[t].samples += 1;
+                hold_nodes[t].cnt += e->cnt;
+            }
+        }
+        hold_ncur = hold_merge(hold_cur, hold_ncur);
+
+        for (int32_t level = 0; level < depth && hold_ncur > 0; level++) {
+            hold_hash_build();
+            int64_t s0 = now_ns();
+            ((f_enum)fn[F_GC_ENUM_INNER])(hold_scan_cb, NULL);
+            hstats.scan_us += (now_ns() - s0) / 1000;
+            hstats.levels++;
+            int32_t nn = 0;
+            for (int32_t i = 0; i < hold_ncur; i++) {
+                ph_hentry *e = &hold_cur[i];
+                int8_t kind;
+                uintptr_t key;
+                if (e->holder == 0) {
+                    kind = HK_NONE;
+                    key = 0;
+                } else if (e->holder_tidx < 0) {
+                    kind = HK_BLOCK;
+                    key = e->holder;
+                } else {
+                    kind = HK_TYPED;
+                    key = (uintptr_t)e->holder_tidx;
+                }
+                int32_t nd = hold_child(e->node, kind, key);
+                if (nd < 0) {
+                    hstats.node_overflow++;
+                    continue;
+                }
+                if (kind == HK_BLOCK) {
+                    hold_nodes[nd].bkind = e->holder_kind;
+                    hold_nodes[nd].bsize = e->holder_size;
+                    hold_nodes[nd].bfirst = e->holder_first;
+                }
+                hold_nodes[nd].units += e->units;
+                hold_nodes[nd].samples += e->samples;
+                hold_nodes[nd].cnt += e->cnt;
+                int follow = kind == HK_TYPED || (kind == HK_BLOCK && static_find(key) < 0);
+                if (follow && level + 1 < depth) {
+                    ph_hentry *x = &nxt[nn++];
+                    memset(x, 0, sizeof(*x));
+                    x->addr = e->holder;
+                    x->from = e->addr;
+                    x->node = nd;
+                    x->holder_tidx = -1;
+                    x->units = e->units;
+                    x->samples = e->samples;
+                    x->cnt = e->cnt;
+                }
+            }
+            nn = hold_merge(nxt, nn);
+            ph_hentry *tmp = hold_cur;
+            hold_cur = nxt;
+            nxt = tmp;
+            hold_ncur = nn;
+        }
+        hstats.gc_no_after = (int64_t)((f_word)fn[F_GC_GC_NO])();
+        ((f_void)fn[F_START_WORLD])();
+        hstats.stop_us += (now_ns() - t2) / 1000;
+        rc = 0;
+        break;
+    }
+    if (rc != 0) {
+        set_error("a collection stayed in progress, holders aborted");
+        goto done;
+    }
+    {
+        int64_t n0 = now_ns();
+        static_build();
+        for (int32_t i = 0; i < hold_nnodes; i++) {
+            if (hold_nodes[i].kind == HK_TYPED || hold_nodes[i].kind == HK_ROOT) {
+                ensure_name((int32_t)hold_nodes[i].key);
+            }
+        }
+        hstats.names_us = (now_ns() - n0) / 1000;
+    }
+    hstats.nodes = hold_nnodes;
+    if (totals) {
+        for (int32_t t = 0; t < n; t++) {
+            totals(t, type_name((int32_t)hold_nodes[t].key), hold_count[t], hold_bytes[t], hold_ns[t], hold_step[t]);
+        }
+    }
+    if (rows) {
+        char path[4096];
+        char item[512];
+        int32_t chain[PH_MAX_DEPTH + 2];
+        for (int32_t i = n; i < hold_nnodes; i++) {
+            ph_hnode *nd = &hold_nodes[i];
+            int32_t c = 0;
+            for (int32_t j = i; j >= 0 && c < PH_MAX_DEPTH + 2; j = hold_nodes[j].parent) {
+                chain[c++] = j;
+            }
+            int under_static = 0;
+            for (int32_t k = 1; k < c; k++) {
+                if (hold_nodes[chain[k]].kind == HK_BLOCK && static_find(hold_nodes[chain[k]].key) >= 0) {
+                    under_static = 1;
+                    break;
+                }
+            }
+            if (under_static) {
+                continue;
+            }
+            size_t len = 0;
+            path[0] = 0;
+            for (int32_t k = c - 1; k >= 0; k--) {
+                hold_label(&hold_nodes[chain[k]], item, sizeof item);
+                if (k != c - 1) {
+                    append(path, sizeof path, &len, " <- ");
+                }
+                append(path, sizeof path, &len, item);
+            }
+            int64_t est = nd->units * hold_step[(int32_t)nd->target];
+            rows(nd->target, nd->level, nd->kind, nd->samples, est, nd->cnt, path);
+        }
+    }
+done:
+    if (out) {
+        *out = hstats;
+    }
+    pthread_mutex_unlock(&gate);
+    return rc;
 }
