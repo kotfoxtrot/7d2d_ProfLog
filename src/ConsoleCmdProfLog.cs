@@ -61,6 +61,17 @@ namespace ProfLog
                 + "proflog entities on|off enable or disable the entity callback timing\n"
                 + "proflog scripts on|off  time Update/FixedUpdate/LateUpdate of every other MonoBehaviour, patched a few ms per frame\n"
                 + "proflog scripts budget <ms>  patching budget per frame for scripts on|off, default 4\n"
+                + "proflog scopes [n]      main-thread call tree: tick, update, gm and coroutines, top n rows by self time, default 25\n"
+                + "proflog scopes on|off   enable or disable the call tree timing\n"
+                + "proflog coroutines [n]  coroutine types by time, last interval\n"
+                + "proflog coroutines on|off  pick up coroutine types not seen before, on by default\n"
+                + "proflog work            network, chunk calculation and pathfinding threads by site, last interval\n"
+                + "proflog work on|off     enable or disable the worker thread timing\n"
+                + "proflog paths           pathfinding by requesting AI task, last interval\n"
+                + "proflog paths on|off    enable or disable the path tracking\n"
+                + "proflog cpu [n]         native CPU samples: PhysX and Job.Worker by job and stage, last interval\n"
+                + "proflog cpu on|off      start or stop the native CPU sampler\n"
+                + "proflog cpu stacks      print the stacks kept since the previous call and keep the next 200\n"
                 + "proflog net             network packages by type, last interval\n"
                 + "proflog net on|off      enable or disable the package timing\n"
                 + "proflog buffs           buff and MinEvent cost, last interval\n"
@@ -231,6 +242,78 @@ namespace ProfLog
                     Out("scripts " + BehaviourProbe.ScriptsState);
                     return true;
 
+                case "scopes":
+                    if (OnOff(p, 1, out v))
+                    {
+                        Scope.Enabled = v;
+                        Out("scopes " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    Out("sites=" + Scope.Patched + " failed=" + Scope.Failed.Count + (Scope.Enabled ? "" : " (off)"));
+                    for (int i = 0; i < Scope.Failed.Count; i++)
+                    {
+                        Out("  FAILED " + Scope.Failed[i]);
+                    }
+                    OutAll(Sampler.ScopeLines(Math.Max(1, IntArg(p, 1, 25)), false));
+                    return true;
+
+                case "coroutines":
+                    if (OnOff(p, 1, out v))
+                    {
+                        CoroutineProbe.Enabled = v;
+                        Out("coroutine discovery " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    Out("coroutines " + CoroutineProbe.State + ", types seen=" + CoroutineProbe.Known + " timed=" + CoroutineProbe.Patched);
+                    OutAll(Sampler.ScopeLines(Math.Max(1, IntArg(p, 1, 25)), true));
+                    return true;
+
+                case "work":
+                    if (OnOff(p, 1, out v))
+                    {
+                        WorkProbe.Enabled = v;
+                        Out("worker timing " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    for (int i = 0; i < WorkProbe.Failed.Count; i++)
+                    {
+                        Out("  FAILED " + WorkProbe.Failed[i]);
+                    }
+                    OutAll(Sampler.WorkLines());
+                    return true;
+
+                case "paths":
+                    if (OnOff(p, 1, out v))
+                    {
+                        PathProbe.Enabled = v;
+                        Out("path tracking " + (v ? "on" : "off"));
+                        return true;
+                    }
+                    for (int i = 0; i < PathProbe.Failed.Count; i++)
+                    {
+                        Out("  FAILED " + PathProbe.Failed[i]);
+                    }
+                    OutAll(Sampler.PathLines());
+                    return true;
+
+                case "cpu":
+                    if (OnOff(p, 1, out v))
+                    {
+                        CpuSampler.Wanted = v;
+                        Out("cpu sampler " + (v ? "on" : "off") + " at the next sample");
+                        return true;
+                    }
+                    if (p.Count >= 2 && p[1].ToLowerInvariant() == "stacks")
+                    {
+                        OutAll(CpuSampler.Stacks());
+                        CpuSampler.RawWanted = 200;
+                        Out("keeping the next 200 stacks, starts at the next sample");
+                        return true;
+                    }
+                    Out("cpu sampler: " + CpuSampler.State + ", build id " + CpuSampler.BuildId);
+                    OutAll(Sampler.CpuLines(Math.Max(1, IntArg(p, 1, 25))));
+                    return true;
+
                 case "net":
                     if (OnOff(p, 1, out v))
                     {
@@ -347,6 +430,14 @@ namespace ProfLog
                     }
             }
             return false;
+        }
+
+        private static void OutAll(List<string> lines)
+        {
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Out(lines[i]);
+            }
         }
 
         private static void ExecuteHeap(List<string> p)

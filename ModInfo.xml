@@ -2,7 +2,7 @@
 <xml>
     <Name value="ProfLog"/>
     <DisplayName value="ProfLog"/>
-    <Version value="1.8"/>
+    <Version value="1.9"/>
     <Description value="Read-only server profiler writing TSV logs."/>
     <Author value="kotfoxtrot"/>
     <Website value="https://github.com/kotfoxtrot/7d2d_ProfLog"/>

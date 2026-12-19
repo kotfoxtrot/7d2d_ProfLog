@@ -149,7 +149,7 @@ namespace ProfLog
             }
         }
 
-        private static int Bucket(Entity e)
+        public static int Bucket(Entity e)
         {
             if (e == null)
             {
@@ -305,7 +305,9 @@ namespace ProfLog
             {
                 sdepth[i] = 0;
             }
+            Scope.ResetFrame();
             ScriptsMainThreadWork();
+            CoroutineProbe.MainThreadWork();
         }
 
         public static void CopyFrame(long[] dst)
@@ -378,7 +380,8 @@ namespace ProfLog
 
         private static readonly int[] sdepth = new int[3];
         private static readonly long[] sstart = new long[3];
-        private static readonly Dictionary<MethodBase, int> scriptIndex = new Dictionary<MethodBase, int>(512);
+        private static readonly MethodInfo scriptEnter = AccessTools.Method(typeof(BehaviourProbe), "SEnter");
+        private static readonly MethodInfo scriptLeave = AccessTools.Method(typeof(BehaviourProbe), "SLeave");
         private static ScriptTarget[] scriptTargets;
         private static long[] scriptTicks = new long[0];
         private static long[] scriptCalls = new long[0];
@@ -498,25 +501,19 @@ namespace ProfLog
             }
             long budget = Stopwatch.Frequency * ScriptsBudgetMs / 1000L;
             long t0 = Stopwatch.GetTimestamp();
-            MethodInfo pre = null;
-            MethodInfo post = null;
             while (scriptCursor < st.Length && Stopwatch.GetTimestamp() - t0 < budget)
             {
                 ScriptTarget t = st[scriptCursor];
                 try
                 {
-                    pre = AccessTools.Method(typeof(BehaviourProbe), "SPre" + t.Msg);
-                    post = AccessTools.Method(typeof(BehaviourProbe), "SPost" + t.Msg);
                     if (want && !t.Patched)
                     {
-                        scriptIndex[t.Method] = scriptCursor;
-                        harmony.Patch(t.Method, new HarmonyMethod(pre), new HarmonyMethod(post));
+                        Weave.Patch(harmony, t.Method, scriptCursor, scriptEnter, scriptLeave, -1);
                         t.Patched = true;
                     }
                     else if (!want && t.Patched)
                     {
-                        harmony.Unpatch(t.Method, pre);
-                        harmony.Unpatch(t.Method, post);
+                        Weave.Remove(harmony, t.Method, scriptEnter);
                         t.Patched = false;
                     }
                 }
@@ -542,16 +539,26 @@ namespace ProfLog
             }
         }
 
-        private static void SEnter(int m)
+        public static void SEnter(int idx)
         {
+            if (!Counters.IsMain())
+            {
+                return;
+            }
+            int m = scriptTargets[idx].Msg;
             if (sdepth[m]++ == 0)
             {
                 sstart[m] = Stopwatch.GetTimestamp();
             }
         }
 
-        private static void SLeave(int m, MethodBase orig)
+        public static void SLeave(int idx)
         {
+            if (!Counters.IsMain())
+            {
+                return;
+            }
+            int m = scriptTargets[idx].Msg;
             int d = --sdepth[m];
             if (d != 0)
             {
@@ -561,31 +568,17 @@ namespace ProfLog
                 }
                 return;
             }
-            if (!Counters.On || orig == null)
-            {
-                return;
-            }
-            int idx;
-            if (!scriptIndex.TryGetValue(orig, out idx))
+            if (!Counters.On)
             {
                 return;
             }
             long dt = Stopwatch.GetTimestamp() - sstart[m];
-            long[] tk = scriptTicks;
-            long[] cl = scriptCalls;
-            if (idx < tk.Length && dt >= 0L)
+            if (dt >= 0L)
             {
-                Interlocked.Add(ref tk[idx], dt);
-                Interlocked.Increment(ref cl[idx]);
+                Interlocked.Add(ref scriptTicks[idx], dt);
+                Interlocked.Increment(ref scriptCalls[idx]);
             }
         }
-
-        public static void SPre0() { SEnter(0); }
-        public static void SPost0(MethodBase __originalMethod) { SLeave(0, __originalMethod); }
-        public static void SPre1() { SEnter(1); }
-        public static void SPost1(MethodBase __originalMethod) { SLeave(1, __originalMethod); }
-        public static void SPre2() { SEnter(2); }
-        public static void SPost2(MethodBase __originalMethod) { SLeave(2, __originalMethod); }
 
         private static void SnapshotScripts(List<BehaviourRow> rows)
         {

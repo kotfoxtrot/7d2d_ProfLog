@@ -176,6 +176,7 @@ namespace ProfLog
             if (!Enabled)
             {
                 cur = -1;
+                CpuSampler.SetSegment(-1);
                 return;
             }
             try
@@ -217,6 +218,7 @@ namespace ProfLog
                 }
             }
             cur = id;
+            CpuSampler.SetSegment(id);
             lastT = now;
             lastCpu = c;
             lastBytes = b;

@@ -172,12 +172,12 @@ namespace ProfLog
                     k.Add(e);
                 }
                 AddComponent(k, "animator", typeof(Animator), 0);
-                AddComponent(k, "rigidbody", typeof(Rigidbody), 0);
+                AddComponent(k, "rigidbody", typeof(Rigidbody), 3);
                 AddComponent(k, "charctrl", typeof(CharacterController), 0);
-                AddComponent(k, "meshcollider", typeof(MeshCollider), 0);
-                AddComponent(k, "boxcollider", typeof(BoxCollider), 0);
-                AddComponent(k, "capsulecollider", typeof(CapsuleCollider), 0);
-                AddComponent(k, "spherecollider", typeof(SphereCollider), 0);
+                AddComponent(k, "meshcollider", typeof(MeshCollider), 3);
+                AddComponent(k, "boxcollider", typeof(BoxCollider), 3);
+                AddComponent(k, "capsulecollider", typeof(CapsuleCollider), 3);
+                AddComponent(k, "spherecollider", typeof(SphereCollider), 3);
                 AddComponent(k, "meshrenderer", typeof(MeshRenderer), 0);
                 AddComponent(k, "skinnedmesh", typeof(SkinnedMeshRenderer), 0);
                 AddComponent(k, "particlesys", typeof(ParticleSystem), 0);
@@ -400,7 +400,7 @@ namespace ProfLog
                         count = all.Length;
                         if (TrackNames && k.NameMode != 0)
                         {
-                            names = new Dictionary<string, int>(256);
+                            names = (k.NameMode == 3) ? BodyNames(all) : new Dictionary<string, int>(256);
                         }
                         if (k.Component)
                         {
@@ -416,7 +416,7 @@ namespace ProfLog
                             {
                                 continue;
                             }
-                            if (names != null)
+                            if (names != null && k.NameMode != 3)
                             {
                                 string key;
                                 try
@@ -621,6 +621,51 @@ namespace ProfLog
             catch
             {
             }
+        }
+
+        private static readonly string[] BodyKinds =
+        {
+            "kinematic", "dynamic asleep", "dynamic awake", "static",
+            "on kinematic", "on dynamic", "trigger", "trigger on body"
+        };
+
+        private static Dictionary<string, int> BodyNames(UnityEngine.Object[] all)
+        {
+            int[] n = new int[32 * 8];
+            for (int i = 0; i < all.Length; i++)
+            {
+                int kind;
+                int layer;
+                Rigidbody r = all[i] as Rigidbody;
+                if ((object)r != null)
+                {
+                    layer = r.gameObject.layer;
+                    kind = r.isKinematic ? 0 : (r.IsSleeping() ? 1 : 2);
+                }
+                else
+                {
+                    Collider c = all[i] as Collider;
+                    if ((object)c == null || !c.enabled)
+                    {
+                        continue;
+                    }
+                    layer = c.gameObject.layer;
+                    Rigidbody on = c.attachedRigidbody;
+                    bool body = on != null;
+                    kind = c.isTrigger ? (body ? 7 : 6) : (!body ? 3 : (on.isKinematic ? 4 : 5));
+                }
+                n[layer * 8 + kind]++;
+            }
+            Dictionary<string, int> o = new Dictionary<string, int>(64);
+            for (int i = 0; i < n.Length; i++)
+            {
+                if (n[i] > 0)
+                {
+                    string layerName = LayerMask.LayerToName(i / 8);
+                    o["layer " + (i / 8) + " " + (string.IsNullOrEmpty(layerName) ? "?" : layerName) + ": " + BodyKinds[i % 8]] = n[i];
+                }
+            }
+            return o;
         }
 
         private static List<NameRow> BuildNameRows(Kind k, Dictionary<string, int> names)

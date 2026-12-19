@@ -69,7 +69,11 @@ namespace ProfLog
             new Tsv { Key = "rss", Prefix = "proflog_rss_", Ext = ".tsv" },
             new Tsv { Key = "heapparts", Prefix = "proflog_heapparts_", Ext = ".tsv" },
             new Tsv { Key = "heap", Prefix = "proflog_heap_", Ext = ".tsv" },
-            new Tsv { Key = "heapobj", Prefix = "proflog_heapobj_", Ext = ".tsv" }
+            new Tsv { Key = "heapobj", Prefix = "proflog_heapobj_", Ext = ".tsv" },
+            new Tsv { Key = "scopes", Prefix = "proflog_scopes_", Ext = ".tsv" },
+            new Tsv { Key = "work", Prefix = "proflog_work_", Ext = ".tsv" },
+            new Tsv { Key = "paths", Prefix = "proflog_paths_", Ext = ".tsv" },
+            new Tsv { Key = "cpu", Prefix = "proflog_cpu_", Ext = ".tsv" }
         };
 
         private static Thread worker;
@@ -84,6 +88,11 @@ namespace ProfLog
         private static readonly long[] extraBuf = new long[(int)Ex.MAX];
         private static readonly long[] allocBuf = new long[(int)Pr.MAX];
         private static readonly Dictionary<int, long> prevCpu = new Dictionary<int, long>(256);
+        private static readonly Dictionary<int, long[]> prevSched = new Dictionary<int, long[]>(256);
+        private static readonly Dictionary<int, string> commOf = new Dictionary<int, string>(256);
+        private static readonly long[] groupThreads = new long[WorkProbe.Groups.Length];
+        private static readonly long[] groupCpuNs = new long[WorkProbe.Groups.Length];
+        private static readonly long[] groupSwitches = new long[WorkProbe.Groups.Length];
         private static readonly StringBuilder sb = new StringBuilder(16384);
         private static readonly int MainTid = Process.GetCurrentProcess().Id;
         private static double mainCpuMs;
@@ -97,6 +106,10 @@ namespace ProfLog
         public static List<NetRow> LastNet = new List<NetRow>();
         public static List<BuffRow> LastBuffs = new List<BuffRow>();
         public static List<RssRow> LastRss = new List<RssRow>();
+        public static List<ScopeRow> LastScopes = new List<ScopeRow>();
+        public static List<WorkRow> LastWork = new List<WorkRow>();
+        public static List<PathRow> LastPaths = new List<PathRow>();
+        public static List<CpuRow> LastCpu = new List<CpuRow>();
         public static long LastFramesCount;
         public static double LastIntervalSec;
 
@@ -371,7 +384,8 @@ namespace ProfLog
             StreamWriter w = W("threads");
             w.WriteLine("# ProfLog threads, cpu_ms from /proc/self/task utime+stime, clk_tck assumed " + ClkTck);
             w.WriteLine("# cpu_pct is percent of ONE core over the interval");
-            w.WriteLine("ts\tuptime_s\tinterval_s\ttid\tname\tcpu_ms\tcpu_pct");
+            w.WriteLine("# run_ms delay_ms switches come from schedstat: exact CPU, time spent runnable but waiting for a core, and times the thread was switched in");
+            w.WriteLine("ts\tuptime_s\tinterval_s\ttid\tname\tcpu_ms\tcpu_pct\trun_ms\tdelay_ms\tswitches");
         }
 
         private static void WritePoolsHeader()
@@ -432,6 +446,37 @@ namespace ProfLog
             b.WriteLine("# Entity.* and Avatar.* and EModel.* run outside GameManager.Update, World.TickEntity runs inside it (TickEntities)");
             b.WriteLine("# group=script: key is the declaring type of the outermost Update/FixedUpdate/LateUpdate, Entity/AvatarController/EModelBase subclasses and GameManager are excluded");
             b.WriteLine("ts\tuptime_s\tinterval_s\tgroup\tkey\tmessage\tn\tms");
+
+            StreamWriter sc = W("scopes");
+            sc.WriteLine("# ProfLog main-thread call tree: a timer inside the body of each listed method, so prefixes and postfixes of other mods are outside it");
+            sc.WriteLine("# root=tick World.TickEntity, update Entity.Update, gm GameManager.gmUpdate, coroutine one row per coroutine type, other everything outside those; entity = class bucket for tick and update");
+            sc.WriteLine("# ms is inclusive, self_ms is without the listed methods called inside; self_ms of all rows of one root and entity adds up to the ms of its root method");
+            sc.WriteLine("# cpu_ms is main-thread CPU for coroutine steps and the pathfinding lock, -1 where it is not measured; ms much larger than cpu_ms means waiting");
+            sc.WriteLine("ts\tuptime_s\tinterval_s\troot\tentity\tsite\tn\tms\tself_ms\tcpu_ms");
+
+            StreamWriter wk = W("work");
+            wk.WriteLine("# ProfLog worker threads by site: net_write NCS_Writer, net_read NCS_Reader, net_recv ReceiveThread, net_logic LogicThread, chunk_calc ChunkCalc, path Pathfinding Thread");
+            wk.WriteLine("# site=(thread): n = threads, cpu_ms = CPU of those threads from schedstat, items = times they were switched in, i.e. wakeups");
+            wk.WriteLine("# site=(rest): cpu_ms = thread CPU minus self_cpu_ms of the sites, n = wakeups; for the network threads that is the polling loop and locks");
+            wk.WriteLine("# cpu_ms includes nested sites, self_cpu_ms does not; items = uncompressed bytes for Compress, chunk positions scanned for task_CalcChunkPositions");
+            wk.WriteLine("# a site also counts calls made by other threads, e.g. SendRaw outside LogicThread");
+            wk.WriteLine("ts\tuptime_s\tinterval_s\tgroup\tsite\tn\twall_ms\tcpu_ms\tself_cpu_ms\titems");
+
+            StreamWriter pt = W("paths");
+            pt.WriteLine("# ProfLog pathfinding by requester: task = EAI task that asked, entity = class bucket");
+            pt.WriteLine("# requests = ASPPathFinderThread.FindPath calls, replaced = the entity was already waiting in the game queue, started = handed to A*, done = finished in the interval by result");
+            pt.WriteLine("# cpu_ms and wall_ms are spent on the pathfinding threads, max_ms the longest single search, nodes = searched nodes, points and length_m describe the returned path");
+            pt.WriteLine("# game_wait_ms = from the request to the hand-over, limited by the game to 8 paths per frame; thread_wait_ms = from the hand-over to a thread picking it up; both are sums");
+            pt.WriteLine("ts\tuptime_s\tinterval_s\ttask\tentity\trequests\treplaced\tstarted\tdone\tcomplete\tpartial\terror\tcpu_ms\twall_ms\tmax_ms\tnodes\tpoints\tlength_m\tgame_wait_ms\tthread_wait_ms");
+
+            StreamWriter cp = W("cpu");
+            cp.WriteLine("# ProfLog native CPU sampler: " + CpuSampler.State + ", build id " + CpuSampler.BuildId);
+            cp.WriteLine("# every CpuSampler.PeriodUs of its own CPU time the main thread or a Job.Worker is interrupted and its native stack is kept; cpu_ms is the CPU those samples stand for, so short rows are estimates");
+            cp.WriteLine("# segment = PlayerLoop subsystem on the main thread, job = job function on a worker or a job the main thread ran while waiting");
+            cp.WriteLine("# stage = step of the physics simulation, or for other rows the engine function entered from script or from the subsystem; [jit] is C# code, [x.so] another library");
+            cp.WriteLine("# detail = what runs inside the stage: the contact function by shape pair when there is one, Baselib_SystemFutex_Notify when the time went into waking worker threads");
+            cp.WriteLine("# area groups the rows; the CpuSampler.TopRows largest rows are written, the remainder is folded into stage=(rest) per thread and area");
+            cp.WriteLine("ts\tuptime_s\tinterval_s\tthread\tarea\tsegment\tjob\tstage\tdetail\tsamples\tcpu_ms");
 
             StreamWriter nt = W("net");
             nt.WriteLine("# ProfLog network packages by type");
@@ -555,9 +600,14 @@ namespace ProfLog
                     LastBehaviours = BehaviourProbe.Snapshot();
                     LastNet = NetProbe.Snapshot();
                     LastBuffs = BuffProbe.Snapshot();
+                    LastScopes = Scope.Snapshot();
+                    LastPaths = PathProbe.Snapshot();
+                    CpuSampler.Control();
+                    LastCpu = CpuSampler.Snapshot();
 
                     string ts = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss", Inv);
                     WriteThreadRows(ts, up, intervalSec);
+                    LastWork = WorkProbe.Snapshot(groupThreads, groupCpuNs, groupSwitches);
                     WriteProbeRow(ts, up, intervalSec, st);
                     WritePoolRows(ts, up);
                     WriteNativeRows(ts, up);
@@ -565,6 +615,10 @@ namespace ProfLog
                     WriteBehaviourRows(ts, up, intervalSec);
                     WriteNetRows(ts, up, intervalSec);
                     WriteBuffRows(ts, up, intervalSec);
+                    WriteScopeRows(ts, up, intervalSec);
+                    WriteWorkRows(ts, up, intervalSec);
+                    WritePathRows(ts, up, intervalSec);
+                    WriteCpuRows(ts, up, intervalSec);
                     SpikeRecorder.Drain(s => WriteSpike(s, total.Elapsed.TotalSeconds));
                     EventLog.Drain(e => WriteEvent(e, total.Elapsed.TotalSeconds));
                     if (MemProbe.SmapsDue())
@@ -1052,6 +1106,78 @@ namespace ProfLog
             }
         }
 
+        private static void RowStart(string ts, double uptime, double intervalSec)
+        {
+            sb.Length = 0;
+            sb.Append(ts).Append('\t').Append(uptime.ToString("F1", Inv)).Append('\t').Append(intervalSec.ToString("F2", Inv));
+        }
+
+        private static void WriteScopeRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("scopes");
+            for (int i = 0; w != null && i < LastScopes.Count; i++)
+            {
+                ScopeRow r = LastScopes[i];
+                RowStart(ts, uptime, intervalSec);
+                sb.Append('\t').Append(r.Root).Append('\t').Append(r.Entity).Append('\t').Append(r.Site).Append('\t').Append(r.N);
+                AppendF(r.Ticks * Counters.TicksToMs, "F3");
+                AppendF(r.SelfTicks * Counters.TicksToMs, "F3");
+                AppendF((r.CpuNs >= 0L) ? r.CpuNs / 1000000.0 : -1.0, "F3");
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void WriteWorkRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("work");
+            for (int i = 0; w != null && i < LastWork.Count; i++)
+            {
+                WorkRow r = LastWork[i];
+                RowStart(ts, uptime, intervalSec);
+                sb.Append('\t').Append(r.Group).Append('\t').Append(r.Site).Append('\t').Append(r.N);
+                AppendF((r.WallTicks >= 0L) ? r.WallTicks * Counters.TicksToMs : -1.0, "F3");
+                AppendF(r.CpuNs / 1000000.0, "F3");
+                AppendF((r.SelfCpuNs == -1L) ? -1.0 : r.SelfCpuNs / 1000000.0, "F3");
+                sb.Append('\t').Append(r.Items);
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void WritePathRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("paths");
+            for (int i = 0; w != null && i < LastPaths.Count; i++)
+            {
+                PathRow r = LastPaths[i];
+                RowStart(ts, uptime, intervalSec);
+                sb.Append('\t').Append(r.Task).Append('\t').Append(r.Entity);
+                sb.Append('\t').Append(r.Requests).Append('\t').Append(r.Replaced).Append('\t').Append(r.Started).Append('\t').Append(r.Done);
+                sb.Append('\t').Append(r.Complete).Append('\t').Append(r.Partial).Append('\t').Append(r.Error);
+                AppendF(r.CpuNs / 1000000.0, "F3");
+                AppendF(r.WallTicks * Counters.TicksToMs, "F3");
+                AppendF(r.MaxWallTicks * Counters.TicksToMs, "F3");
+                sb.Append('\t').Append(r.Nodes).Append('\t').Append(r.Points);
+                AppendF(r.LengthDm / 10.0, "F1");
+                AppendF(r.GameWaitTicks * Counters.TicksToMs, "F1");
+                AppendF(r.ThreadWaitTicks * Counters.TicksToMs, "F1");
+                w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void WriteCpuRows(string ts, double uptime, double intervalSec)
+        {
+            StreamWriter w = W("cpu");
+            for (int i = 0; w != null && i < LastCpu.Count; i++)
+            {
+                CpuRow r = LastCpu[i];
+                RowStart(ts, uptime, intervalSec);
+                sb.Append('\t').Append(r.Thread).Append('\t').Append(r.Area).Append('\t').Append(r.Segment).Append('\t').Append(Clean(r.Job)).Append('\t').Append(Clean(r.Stage));
+                sb.Append('\t').Append(Clean(r.Detail)).Append('\t').Append(r.Samples);
+                AppendF(r.Ns / 1000000.0, "F3");
+                w.WriteLine(sb.ToString());
+            }
+        }
+
         private static string TopSegments(long[] seg, int n)
         {
             if (seg == null || seg.Length == 0)
@@ -1305,6 +1431,9 @@ namespace ProfLog
 
             string up = uptime.ToString("F1", Inv);
             string ivs = intervalSec.ToString("F2", Inv);
+            Array.Clear(groupThreads, 0, groupThreads.Length);
+            Array.Clear(groupCpuNs, 0, groupCpuNs.Length);
+            Array.Clear(groupSwitches, 0, groupSwitches.Length);
 
             for (int i = 0; i < dirs.Length; i++)
             {
@@ -1321,6 +1450,25 @@ namespace ProfLog
                 {
                     continue;
                 }
+
+                string name;
+                if (!commOf.TryGetValue(tid, out name) || jiffies < 5L || Rows % 30L == 0L)
+                {
+                    name = ReadComm(d);
+                    commOf[tid] = name;
+                }
+                long runNs = 0L;
+                long delayNs = 0L;
+                long switches = 0L;
+                ReadSched(d, tid, ref runNs, ref delayNs, ref switches);
+                int group = WorkProbe.GroupOfThread(name);
+                if (group >= 0)
+                {
+                    groupThreads[group]++;
+                    groupCpuNs[group] += runNs;
+                    groupSwitches[group] += switches;
+                }
+                CpuSampler.Attach(tid, CpuSampler.GroupOfThread(name, tid == MainTid));
 
                 long prev;
                 bool had = prevCpu.TryGetValue(tid, out prev);
@@ -1346,13 +1494,39 @@ namespace ProfLog
                 }
                 double pct = cpuMs / (intervalSec * 1000.0) * 100.0;
 
-                string name = ReadComm(d);
                 sb.Length = 0;
                 sb.Append(ts).Append('\t').Append(up).Append('\t').Append(ivs);
                 sb.Append('\t').Append(tid).Append('\t').Append(name);
                 sb.Append('\t').Append(cpuMs.ToString("F1", Inv));
                 sb.Append('\t').Append(pct.ToString("F2", Inv));
+                AppendF(runNs / 1000000.0, "F2");
+                AppendF(delayNs / 1000000.0, "F2");
+                sb.Append('\t').Append(switches);
                 w.WriteLine(sb.ToString());
+            }
+        }
+
+        private static void ReadSched(string dir, int tid, ref long runNs, ref long delayNs, ref long switches)
+        {
+            try
+            {
+                string[] f = File.ReadAllText(Path.Combine(dir, "schedstat")).Split(' ');
+                long[] now = new long[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    now[i] = long.Parse(f[i], Inv);
+                }
+                long[] p;
+                if (prevSched.TryGetValue(tid, out p) && now[0] >= p[0])
+                {
+                    runNs = now[0] - p[0];
+                    delayNs = now[1] - p[1];
+                    switches = now[2] - p[2];
+                }
+                prevSched[tid] = now;
+            }
+            catch
+            {
             }
         }
 
@@ -1420,6 +1594,10 @@ namespace ProfLog
             Say(EntitiesLine());
             Say(NetLine(6));
             Say(BuffsLine(6));
+            Say(ScopesLine(10));
+            Say(WorkLine());
+            Say(PathsLine(5));
+            Say(CpuLine());
             SayCull(intervalSec, st);
             Say(PoolProbe.SummaryLine(st.Pools));
             Say(PoolProbe.TopClassesLine(6));
@@ -1632,6 +1810,158 @@ namespace ProfLog
                 b.Append(' ').Append(ev[i].Event).Append('=').Append((ev[i].Ticks * Counters.TicksToMs / frames).ToString("F3", Inv));
             }
             return b.ToString();
+        }
+
+        public static string ScopesLine(int top)
+        {
+            if (LastScopes.Count == 0)
+            {
+                return "scopes: none";
+            }
+            double frames = Math.Max(1L, LastFramesCount);
+            List<ScopeRow> rows = new List<ScopeRow>(LastScopes);
+            rows.Sort((x, y) => y.SelfTicks.CompareTo(x.SelfTicks));
+            StringBuilder b = new StringBuilder(512);
+            b.Append("scopes self ms/frame:");
+            for (int i = 0; i < rows.Count && i < top; i++)
+            {
+                b.Append(' ').Append(rows[i].Root).Append('/').Append(rows[i].Entity).Append('/').Append(rows[i].Site).Append('=');
+                b.Append((rows[i].SelfTicks * Counters.TicksToMs / frames).ToString("F2", Inv));
+            }
+            rows.RemoveAll(r => r.Root != "coroutine");
+            b.Append(" | coroutines:");
+            for (int i = 0; i < rows.Count && i < 4; i++)
+            {
+                b.Append(' ').Append(rows[i].Site).Append('=').Append((rows[i].Ticks * Counters.TicksToMs / frames).ToString("F2", Inv));
+                b.Append("(cpu ").Append((Math.Max(0L, rows[i].CpuNs) / 1000000.0 / frames).ToString("F2", Inv)).Append(')');
+            }
+            return b.ToString();
+        }
+
+        public static string WorkLine()
+        {
+            StringBuilder b = new StringBuilder(512);
+            b.Append("worker threads % of a core:");
+            for (int i = 0; i < LastWork.Count; i++)
+            {
+                WorkRow r = LastWork[i];
+                if (r.Site == "(thread)")
+                {
+                    b.Append(" | ").Append(r.Group).Append('=').Append(CorePct(r.CpuNs / 1000000.0).ToString("F1", Inv)).Append(" x").Append(r.N);
+                }
+                else if (r.SelfCpuNs > 0L)
+                {
+                    b.Append(' ').Append(r.Site).Append('=').Append(CorePct(r.SelfCpuNs / 1000000.0).ToString("F1", Inv));
+                }
+            }
+            return b.ToString();
+        }
+
+        public static string PathsLine(int top)
+        {
+            StringBuilder b = new StringBuilder(256);
+            b.Append("paths:");
+            for (int i = 0; i < LastPaths.Count && i < top; i++)
+            {
+                PathRow r = LastPaths[i];
+                b.Append(' ').Append(r.Task).Append('/').Append(r.Entity).Append('=').Append(CorePct(r.CpuNs / 1000000.0).ToString("F1", Inv)).Append('%');
+                b.Append("(done ").Append(r.Done).Append(" partial ").Append(r.Partial).Append(" error ").Append(r.Error).Append(')');
+            }
+            return b.Append((LastPaths.Count == 0) ? " none" : "").ToString();
+        }
+
+        public static string CpuLine()
+        {
+            if (LastCpu.Count == 0)
+            {
+                return "cpu samples: " + CpuSampler.State;
+            }
+            Dictionary<string, long> sum = new Dictionary<string, long>();
+            for (int i = 0; i < LastCpu.Count; i++)
+            {
+                string k = LastCpu[i].Thread + " " + LastCpu[i].Area;
+                long v;
+                sum.TryGetValue(k, out v);
+                sum[k] = v + LastCpu[i].Ns;
+            }
+            List<KeyValuePair<string, long>> l = new List<KeyValuePair<string, long>>(sum);
+            l.Sort((x, y) => y.Value.CompareTo(x.Value));
+            StringBuilder b = new StringBuilder(512);
+            b.Append("cpu samples % of a core:");
+            for (int i = 0; i < l.Count && i < 14; i++)
+            {
+                b.Append(" | ").Append(l[i].Key).Append('=').Append(CorePct(l[i].Value / 1000000.0).ToString("F1", Inv));
+            }
+            return b.ToString();
+        }
+
+        public static List<string> ScopeLines(int top, bool coroutines)
+        {
+            List<string> o = new List<string>();
+            List<ScopeRow> rows = new List<ScopeRow>();
+            double frames = Math.Max(1L, LastFramesCount);
+            for (int i = 0; i < LastScopes.Count; i++)
+            {
+                if (!coroutines || LastScopes[i].Root == "coroutine")
+                {
+                    rows.Add(LastScopes[i]);
+                }
+            }
+            rows.Sort((x, y) => y.SelfTicks.CompareTo(x.SelfTicks));
+            for (int i = 0; i < rows.Count && i < top; i++)
+            {
+                ScopeRow r = rows[i];
+                o.Add(string.Format(Inv, "  {0,-9} {1,-12} {2,-52} self={3,7:F3} incl={4,7:F3} ms/frame n={5,7:F1}/frame{6}",
+                    r.Root, r.Entity, r.Site, r.SelfTicks * Counters.TicksToMs / frames, r.Ticks * Counters.TicksToMs / frames, r.N / frames,
+                    (r.CpuNs >= 0L) ? string.Format(Inv, " cpu={0:F3}", r.CpuNs / 1000000.0 / frames) : ""));
+            }
+            return o;
+        }
+
+        private static double CorePct(double ms)
+        {
+            return (LastIntervalSec > 0.0) ? ms / LastIntervalSec / 10.0 : 0.0;
+        }
+
+        public static List<string> WorkLines()
+        {
+            List<string> o = new List<string>();
+            for (int i = 0; i < LastWork.Count; i++)
+            {
+                WorkRow r = LastWork[i];
+                o.Add(string.Format(Inv, "  {0,-11} {1,-48} {2,7:F2}% of a core n={3} items={4}", r.Group, r.Site,
+                    CorePct(((r.SelfCpuNs == -1L) ? r.CpuNs : r.SelfCpuNs) / 1000000.0), r.N, r.Items));
+            }
+            return o;
+        }
+
+        public static List<string> PathLines()
+        {
+            List<string> o = new List<string>();
+            for (int i = 0; i < LastPaths.Count; i++)
+            {
+                PathRow r = LastPaths[i];
+                double d = Math.Max(1L, r.Done);
+                o.Add(string.Format(Inv, "  {0,-32} {1,-12} {2,6:F2}% of a core req={3} replaced={4} done={5} ok={6} partial={7} error={8} | avg {9:F1}ms {10:F0} nodes {11:F0}m, max {12:F0}ms, wait game {13:F0}ms thread {14:F0}ms",
+                    r.Task, r.Entity, CorePct(r.CpuNs / 1000000.0), r.Requests, r.Replaced, r.Done, r.Complete, r.Partial, r.Error,
+                    r.CpuNs / 1000000.0 / d, r.Nodes / d, r.LengthDm / 10.0 / d, r.MaxWallTicks * Counters.TicksToMs,
+                    r.GameWaitTicks * Counters.TicksToMs / Math.Max(1L, r.Started), r.ThreadWaitTicks * Counters.TicksToMs / d));
+            }
+            return o;
+        }
+
+        public static List<string> CpuLines(int top)
+        {
+            List<string> o = new List<string>();
+            CpuSamplerStats s = CpuSampler.LastStats;
+            o.Add(string.Format(Inv, "signals={0} dropped={1} processed={2} guessed={3} broken={4} overflow={5} threads={6} signal={7} handler={8:F2}ms drain={9:F2}ms",
+                s.Signals, s.Dropped, s.Processed, s.Guessed, s.Broken, s.Overflow, s.Threads, s.Signo, s.HandlerNs / 1000000.0, s.DrainNs / 1000000.0));
+            for (int i = 0; i < LastCpu.Count && i < top; i++)
+            {
+                CpuRow r = LastCpu[i];
+                o.Add(string.Format(Inv, "  {0,-10} {1,6:F2}% {2,-17} | {3} | {4} | {5} | {6}", r.Thread, CorePct(r.Ns / 1000000.0), r.Area, r.Segment, r.Job, r.Stage, r.Detail));
+            }
+            return o;
         }
 
         private static void SayFrame(double intervalSec)

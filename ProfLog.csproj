@@ -4,7 +4,7 @@
     <TargetFramework>net48</TargetFramework>
     <AssemblyName>ProfLog</AssemblyName>
     <RootNamespace>ProfLog</RootNamespace>
-    <Version>1.8.0</Version>
+    <Version>1.9.0</Version>
     <LangVersion>8</LangVersion>
     <Nullable>disable</Nullable>
     <Optimize>true</Optimize>
@@ -24,7 +24,8 @@
   </PropertyGroup>
 
   <Target Name="BuildNativeHeap" AfterTargets="Build" Condition="'$(OS)' != 'Windows_NT'">
-    <Exec Command="gcc -O2 -fPIC -shared -Wall -Wextra -o &quot;$(OutputPath)libproflogheap.so&quot; native/proflogheap.c -lpthread" />
+    <Exec Command="gcc -O2 -fPIC -shared -Wall -Wextra -o &quot;$(OutputPath)libproflogheap.so&quot; native/proflogheap.c native/proflogcpu.c -lpthread" />
+    <Copy SourceFiles="symbols/unityplayer.sym.gz" DestinationFolder="$(OutputPath)" />
   </Target>
 
   <Target Name="CheckManagedDir" BeforeTargets="BeforeBuild">
@@ -66,6 +67,10 @@
     </Reference>
     <Reference Include="UnityEngine.AudioModule">
       <HintPath>$(ManagedDir)/UnityEngine.AudioModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="AstarPathfindingProject">
+      <HintPath>$(ManagedDir)/AstarPathfindingProject.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="LogLibrary">
